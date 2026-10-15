@@ -622,3 +622,128 @@ func testPaymentIdentifier(method string) string {
 		return "payment-id"
 	}
 }
+
+func TestP2PMultiCurrencyAdsAndAdminPrices(t *testing.T) {
+	pool := p2pTestPool(t)
+	ctx := context.Background()
+	p2p := NewP2PRepo(pool)
+	ledger := NewLedgerRepo(pool)
+	sellerID := newTestUser(t, pool)
+	buyerID := newTestUser(t, pool)
+
+	// A price stays in force until a newer one is set: with only an old row,
+	// that old row is still the current price.
+	if _, err := pool.Exec(ctx, `DELETE FROM p2p_price_history WHERE fiat_currency='GBP'`); err != nil {
+		t.Fatalf("clear GBP prices: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO p2p_price_history(asset,fiat_currency,price,price_date) VALUES('BI2XUSD','GBP',0.5,CURRENT_DATE-5)`); err != nil {
+		t.Fatalf("insert old price: %v", err)
+	}
+	price, err := p2p.PriceForCurrency(ctx, "BI2XUSD", "GBP")
+	if err != nil || price.Price != "0.50000000" {
+		t.Fatalf("old price should still apply: %+v err=%v", price, err)
+	}
+	if _, err = p2p.PriceForCurrency(ctx, "USDT", "GBP"); err == nil {
+		t.Fatal("a pair that never had a price must report that none is set")
+	}
+	// Restarting must not overwrite an admin-set price with the seed default.
+	// db.New against the same schema re-runs every migration, including the seeds.
+	rerun, err := db.New(ctx, pool.Config().ConnString())
+	if err != nil {
+		t.Fatalf("re-run migrations: %v", err)
+	}
+	rerun.Close()
+	price, err = p2p.PriceForCurrency(ctx, "BI2XUSD", "GBP")
+	if err != nil || price.Price != "0.50000000" {
+		t.Fatalf("re-running migrations changed an existing price: %+v err=%v", price, err)
+	}
+
+	// Admin sets a new GBP price on every asset; the newest wins and history is kept.
+	set, err := p2p.SetPrices(ctx, "gbp", nil, "0.8")
+	if err != nil || len(set) != len(P2PAssets) {
+		t.Fatalf("set prices: %v err=%v", set, err)
+	}
+	if price, err = p2p.PriceForCurrency(ctx, "BI2XUSD", "GBP"); err != nil || price.Price != "0.80000000" {
+		t.Fatalf("new price should apply: %+v err=%v", price, err)
+	}
+	if _, err = p2p.SetPrices(ctx, "GBP", []string{"BI2XUSD"}, "0.81"); err != nil {
+		t.Fatalf("same-day update: %v", err)
+	}
+	history, err := p2p.PriceHistory(ctx, "BI2XUSD", "GBP", 10)
+	if err != nil || len(history) != 2 || history[0].Price != "0.81000000" || history[1].Price != "0.50000000" {
+		t.Fatalf("history = %+v err=%v", history, err)
+	}
+	if _, err = p2p.SetPrices(ctx, "XXX", nil, "1"); err == nil {
+		t.Fatal("unsupported currency must be rejected")
+	}
+	if _, err = p2p.SetPrices(ctx, "GBP", nil, "-3"); err == nil {
+		t.Fatal("negative price must be rejected")
+	}
+	current, err := p2p.CurrentPrices(ctx)
+	if err != nil || len(current) == 0 {
+		t.Fatalf("current prices: %v err=%v", current, err)
+	}
+
+	// A UK seller posts an ad: currency comes from the method, price from the admin.
+	if err = ledger.CreditBalance(ctx, sellerID, "BI2XUSD", "20200000"); err != nil {
+		t.Fatalf("credit seller: %v", err)
+	}
+	if _, _, err = p2p.FundWallet(ctx, sellerID, "20200000", "fund-gbp-0001"); err != nil {
+		t.Fatalf("fund P2P wallet: %v", err)
+	}
+	if _, err = p2p.EstablishP2PUsername(ctx, sellerID, "uk_seller"); err != nil {
+		t.Fatalf("username: %v", err)
+	}
+	account, err := p2p.UpsertPaymentAccountFields(ctx, sellerID, "Faster Payments", map[string]string{
+		"accountName": "Jo Smith", "bankName": "Barclays", "sortCode": "12-34-56", "identifier": "12345678",
+	}, "")
+	if err != nil || account.Details["sortCode"] != "123456" || account.BankName != "Barclays" {
+		t.Fatalf("save UK account: %+v err=%v", account, err)
+	}
+	if _, err = p2p.CreateListingWithLimits(ctx, sellerID, "SELL", "BI2XUSD", "10000000", []string{"Faster Payments", "UPI"}, "", "", ""); err == nil {
+		t.Fatal("mixing GBP and INR payment methods in one ad must be rejected")
+	}
+	listing, err := p2p.CreateListingWithLimits(ctx, sellerID, "SELL", "BI2XUSD", "10000000", []string{"Faster Payments"}, "", "", "")
+	if err != nil {
+		t.Fatalf("create GBP listing: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM p2p_orders WHERE listing_id=$1`, listing.ID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM p2p_listings WHERE id=$1`, listing.ID)
+	})
+	if listing.FiatCurrency != "GBP" || listing.Price != "0.81000000" {
+		t.Fatalf("listing currency/price = %s %s", listing.FiatCurrency, listing.Price)
+	}
+	gbpOnly, total, err := p2p.ListingsPage(ctx, "", "BI2XUSD", "GBP", "Faster Payments", true, 50, 0)
+	if err != nil || total < 1 || len(gbpOnly) < 1 {
+		t.Fatalf("GBP filter: %d/%d err=%v", len(gbpOnly), total, err)
+	}
+	if other, _, err := p2p.ListingsPage(ctx, "", "BI2XUSD", "INR", "", true, 50, 0); err != nil {
+		t.Fatalf("INR filter: %v", err)
+	} else {
+		for _, l := range other {
+			if l.ID == listing.ID {
+				t.Fatal("a GBP ad must not appear under the INR filter")
+			}
+		}
+	}
+
+	// The buyer's order snapshots the seller's payment details and the currency.
+	order, err := p2p.CreateOrderWithPayment(ctx, buyerID, listing.ID, "5000000", "Faster Payments", "order-gbp-0001")
+	if err != nil {
+		t.Fatalf("create GBP order: %v", err)
+	}
+	if order.FiatCurrency != "GBP" || order.PaymentDetails["sortCode"] != "123456" || order.PaymentBankName != "Barclays" || order.PaymentAccountID != "12345678" {
+		t.Fatalf("order snapshot wrong: %+v", order)
+	}
+	// Later edits to the account don't change an existing order.
+	if _, err = p2p.UpsertPaymentAccountFields(ctx, sellerID, "Faster Payments", map[string]string{
+		"accountName": "Jo Smith", "bankName": "Barclays", "sortCode": "654321", "identifier": "87654321",
+	}, ""); err != nil {
+		t.Fatalf("edit account: %v", err)
+	}
+	reloaded, err := p2p.Order(ctx, buyerID, order.ID)
+	if err != nil || reloaded.PaymentDetails["sortCode"] != "123456" {
+		t.Fatalf("order details changed after account edit: %+v err=%v", reloaded, err)
+	}
+}

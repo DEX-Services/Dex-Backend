@@ -80,6 +80,12 @@ type adminP2PResolutionRequest struct {
 	Resolution string `json:"resolution"`
 }
 
+type adminP2PPriceRequest struct {
+	FiatCurrency string   `json:"fiatCurrency"`
+	Price        string   `json:"price"`
+	Assets       []string `json:"assets"`
+}
+
 const adminLoginID = "admin"
 
 type adminLoginRequest struct {
@@ -653,4 +659,50 @@ func (s *AdminServer) requireAdmin(w http.ResponseWriter, r *http.Request) bool 
 		return false
 	}
 	return true
+}
+
+// P2PPrices: GET /admin/p2p/prices lists the price currently in force for every
+// asset/currency (plus the supported assets and currencies); with ?asset= and
+// ?currency= it returns that pair's change history instead.
+// POST /admin/p2p/prices sets a new price for a currency (on the listed
+// assets, or all of them). A price stays in force until a newer one is set.
+func (s *AdminServer) P2PPrices(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		asset, currency := r.URL.Query().Get("asset"), r.URL.Query().Get("currency")
+		if asset != "" || currency != "" {
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			history, err := s.P2P.PriceHistory(r.Context(), asset, currency, limit)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"history": history})
+			return
+		}
+		prices, err := s.P2P.CurrentPrices(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "could not load P2P prices")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"prices": prices, "assets": repo.P2PAssets, "currencies": repo.P2PSupportedCurrencies()})
+	case http.MethodPost:
+		var req adminP2PPriceRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+		prices, err := s.P2P.SetPrices(r.Context(), req.FiatCurrency, req.Assets, req.Price)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.Log.Info("admin set p2p price", "currency", strings.ToUpper(strings.TrimSpace(req.FiatCurrency)), "price", req.Price, "assets", len(prices))
+		writeJSON(w, http.StatusOK, map[string]any{"prices": prices})
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
 }

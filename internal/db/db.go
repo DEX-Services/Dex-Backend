@@ -188,12 +188,15 @@ CREATE TABLE IF NOT EXISTS p2p_price_history (
 	created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 	UNIQUE (asset, fiat_currency, price_date)
 );
+-- Seed an INR price only when none exists at all: prices now stay in force
+-- until an admin sets a newer one (see P2PRepo.PriceForCurrency), so seeding
+-- "for today" on every boot would silently override the admin's price with 100.
 INSERT INTO p2p_price_history (asset, fiat_currency, price, price_date)
-VALUES ('USDC', 'INR', 100, CURRENT_DATE)
-ON CONFLICT (asset, fiat_currency, price_date) DO NOTHING;
+SELECT 'USDC', 'INR', 100, CURRENT_DATE
+WHERE NOT EXISTS (SELECT 1 FROM p2p_price_history WHERE asset='USDC' AND fiat_currency='INR');
 INSERT INTO p2p_price_history (asset, fiat_currency, price, price_date)
-VALUES ('BI2XUSD', 'INR', 100, CURRENT_DATE)
-ON CONFLICT (asset, fiat_currency, price_date) DO NOTHING;
+SELECT 'BI2XUSD', 'INR', 100, CURRENT_DATE
+WHERE NOT EXISTS (SELECT 1 FROM p2p_price_history WHERE asset='BI2XUSD' AND fiat_currency='INR');
 -- Historical price rows recorded under the pre-rename asset name. No CHECK
 -- constraint here to violate (this table has none on asset), so this is a
 -- data-consistency cleanup rather than a required fix — old rows would
@@ -1520,8 +1523,8 @@ ALTER TABLE p2p_admin_wallet_entries ADD CONSTRAINT p2p_admin_wallet_entries_ass
 -- ensureP2PTables — see PriceFor's 1:1-peg comment in p2p.go for why this
 -- is a fixed value, not a live feed.
 INSERT INTO p2p_price_history (asset, fiat_currency, price, price_date)
-VALUES ('USDT', 'INR', 100, CURRENT_DATE)
-ON CONFLICT (asset, fiat_currency, price_date) DO NOTHING;
+SELECT 'USDT', 'INR', 100, CURRENT_DATE
+WHERE NOT EXISTS (SELECT 1 FROM p2p_price_history WHERE asset='USDT' AND fiat_currency='INR');
 `
 
 // ensureP2PWalletUnfundIdempotency adds a real unique-constraint-backed
@@ -1671,9 +1674,10 @@ CREATE INDEX IF NOT EXISTS user_balances_market_type_idx ON user_balances (marke
 // Seed rates are the price of one pegged stable unit (BI2XUSD/USDT/USDC) per
 // currency. India's 100 is the platform's own rate; the rest are
 // placeholder, roughly-market values that MUST be reviewed/updated before real
-// trading — like INR they exist for today only, so any currency whose price
-// isn't entered for the current date rejects new ads with "today's price has
-// not been entered". Keep this currency list in sync with p2p_catalog.go.
+// trading. They are only inserted when an asset/currency has no price at all;
+// from then on the price in force is whatever an admin last set (Admin > P2P
+// Prices) and it stays in force until they set a new one. Keep this currency
+// list in sync with p2p_catalog.go.
 const ensureP2PMultiCurrency = `
 ALTER TABLE p2p_listings DROP CONSTRAINT IF EXISTS p2p_listings_payment_method_check;
 ALTER TABLE p2p_orders DROP CONSTRAINT IF EXISTS p2p_orders_payment_method_check;
@@ -1688,5 +1692,7 @@ CROSS JOIN (VALUES
 	('INR', 100::numeric), ('PKR', 280), ('BDT', 120), ('AED', 3.67), ('SGD', 1.35), ('MYR', 4.5),
 	('GBP', 0.78), ('THB', 35), ('EUR', 0.92), ('USD', 1), ('CNY', 7.2), ('HKD', 7.8)
 ) AS c(currency, rate)
-ON CONFLICT (asset, fiat_currency, price_date) DO NOTHING;
+WHERE NOT EXISTS (
+	SELECT 1 FROM p2p_price_history h WHERE h.asset = a.asset AND h.fiat_currency = c.currency
+);
 `

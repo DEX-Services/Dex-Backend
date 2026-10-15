@@ -109,3 +109,23 @@ func TestValidateP2PPaymentFields(t *testing.T) {
 		t.Errorf("normalization failed: %v %v", out, err)
 	}
 }
+
+func TestNormalizeP2PPrice(t *testing.T) {
+	for _, ok := range []string{"100", "100.5", " 0.00000001 ", "3.67", "280.12345678"} {
+		if _, err := normalizeP2PPrice(ok); err != nil {
+			t.Errorf("%q should be valid: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "0", "0.0", "-1", "abc", "1e3", "1,5", "1.123456789", "+5"} {
+		if _, err := normalizeP2PPrice(bad); err == nil {
+			t.Errorf("%q should be rejected", bad)
+		}
+	}
+}
+
+func TestP2PSupportedCurrencies(t *testing.T) {
+	got := P2PSupportedCurrencies()
+	if len(got) != 12 || got[0] != "INR" {
+		t.Fatalf("unexpected currencies: %v", got)
+	}
+}

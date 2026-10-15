@@ -246,6 +246,7 @@ func main() {
 	mux.HandleFunc("/admin/dashboard", adminSrv.Dashboard)
 	mux.HandleFunc("/admin/profile", adminSrv.Profile)
 	mux.HandleFunc("/admin/p2p/appeals", adminSrv.P2PAppeals)
+	mux.HandleFunc("/admin/p2p/prices", adminSrv.P2PPrices)
 	mux.HandleFunc("/admin/p2p/proofs/download", adminSrv.P2PProofDownload)
 	mux.HandleFunc("/admin/users/search", adminSrv.SearchUsers)
 	mux.HandleFunc("/admin/users/balance", adminSrv.AdjustUserBalance)

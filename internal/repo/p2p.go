@@ -98,8 +98,10 @@ func (r *P2PRepo) PriceFor(ctx context.Context, asset string) (*models.P2PPrice,
 	return r.PriceForCurrency(ctx, asset, "INR")
 }
 
-// PriceForCurrency is today's price of one unit of asset in the given fiat
-// currency (one of the catalog's currencies; see p2p_catalog.go).
+// PriceForCurrency is the current price of one unit of asset in the given
+// fiat currency (one of the catalog's currencies; see p2p_catalog.go): the
+// most recent price an admin has set, which stays in force until a newer one is
+// set (see SetPrices) rather than expiring at midnight.
 func (r *P2PRepo) PriceForCurrency(ctx context.Context, asset, currency string) (*models.P2PPrice, error) {
 	asset, err := normalizeP2PAsset(asset)
 	if err != nil {
@@ -113,9 +115,9 @@ func (r *P2PRepo) PriceForCurrency(ctx context.Context, asset, currency string) 
 		return nil, fmt.Errorf("unsupported P2P currency %q", currency)
 	}
 	var p models.P2PPrice
-	err = r.pool.QueryRow(ctx, `SELECT asset,fiat_currency,price::text,price_date::text,created_at FROM p2p_price_history WHERE asset=$1 AND fiat_currency=$2 AND price_date=CURRENT_DATE ORDER BY created_at DESC LIMIT 1`, asset, currency).Scan(&p.Asset, &p.FiatCurrency, &p.Price, &p.PriceDate, &p.CreatedAt)
+	err = r.pool.QueryRow(ctx, `SELECT asset,fiat_currency,price::text,price_date::text,created_at FROM p2p_price_history WHERE asset=$1 AND fiat_currency=$2 AND price_date<=CURRENT_DATE ORDER BY price_date DESC, created_at DESC LIMIT 1`, asset, currency).Scan(&p.Asset, &p.FiatCurrency, &p.Price, &p.PriceDate, &p.CreatedAt)
 	if err == pgx.ErrNoRows {
-		return nil, fmt.Errorf("today's %s/%s P2P price has not been entered", asset, currency)
+		return nil, fmt.Errorf("no %s/%s P2P price has been set yet", asset, currency)
 	}
 	return &p, err
 }
@@ -223,9 +225,9 @@ func validateIdempotencyKey(key string, required bool) (string, error) {
 
 func (r *P2PRepo) todayPriceTx(ctx context.Context, tx pgx.Tx, asset, currency string) (string, error) {
 	var price string
-	err := tx.QueryRow(ctx, `SELECT price::text FROM p2p_price_history WHERE asset=$1 AND fiat_currency=$2 AND price_date=CURRENT_DATE LIMIT 1`, asset, currency).Scan(&price)
+	err := tx.QueryRow(ctx, `SELECT price::text FROM p2p_price_history WHERE asset=$1 AND fiat_currency=$2 AND price_date<=CURRENT_DATE ORDER BY price_date DESC, created_at DESC LIMIT 1`, asset, currency).Scan(&price)
 	if err == pgx.ErrNoRows {
-		return "", fmt.Errorf("today's %s/%s P2P price has not been entered", asset, currency)
+		return "", fmt.Errorf("no %s/%s P2P price has been set yet", asset, currency)
 	}
 	return price, err
 }
