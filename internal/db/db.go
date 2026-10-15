@@ -96,10 +96,10 @@ func New(ctx context.Context, connString string) (*pgxpool.Pool, error) {
 	// to the shared limit on larger deploy hosts — exactly what caused
 	// repeated "remaining connection slots are reserved for roles with the
 	// SUPERUSER attribute" exhaustion the same day the limit dropped.
-	// matching-engine caps at 6, bots at 3, prediction-service at 3
+	// matching-engine caps at 6, bots at 4, prediction-service at 2
 	// (previously completely uncapped — a second real contributor to that
 	// exhaustion, not just this service); backend (heaviest HTTP/auth
-	// traffic) gets 8: 8+6+3+3 = 20, leaving 5 of the 25 for Aiven's reserved
+	// traffic) gets 8: 8+6+4+2 = 20, leaving 5 of the 25 for Aiven's reserved
 	// slots and manual psql/diagnostic sessions.
 	cfg, err := pgxpool.ParseConfig(connString)
 	if err != nil {
