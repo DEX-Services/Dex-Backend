@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -105,6 +106,11 @@ func New(ctx context.Context, connString string) (*pgxpool.Pool, error) {
 		return nil, err
 	}
 	cfg.MaxConns = 10
+	// Safe behind PgBouncer in transaction mode: cache statement
+	// descriptions client-side instead of server-side prepared statements
+	// (which a transaction-mode pooler can't pin to one backend connection).
+	// Works identically against a direct Postgres connection.
+	cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeCacheDescribe
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
