@@ -1672,9 +1672,11 @@ CREATE INDEX IF NOT EXISTS user_balances_market_type_idx ON user_balances (marke
 // method CHECKs are dropped here for databases created before that change.
 //
 // Seed rates are the price of one pegged stable unit (BI2XUSD/USDT/USDC) per
-// currency. India's 100 is the platform's own rate; the rest are
-// placeholder, roughly-market values that MUST be reviewed/updated before real
-// trading. They are only inserted when an asset/currency has no price at all;
+// currency. India's 100 is the platform's own rate; every other currency is
+// that same 100 INR converted at the mid-market rate on 2026-10-15
+// (exchangerate-api.com: 1 USD = 95.26 INR), so one unit is worth the same
+// real value in every country. Exchange rates move — update them from
+// Admin > P2P Prices. They are only inserted when an asset/currency has no price at all;
 // from then on the price in force is whatever an admin last set (Admin > P2P
 // Prices) and it stays in force until they set a new one. Keep this currency
 // list in sync with p2p_catalog.go.
@@ -1689,8 +1691,8 @@ INSERT INTO p2p_price_history (asset, fiat_currency, price, price_date)
 SELECT a.asset, c.currency, c.rate, CURRENT_DATE
 FROM (VALUES ('BI2XUSD'), ('USDT'), ('USDC')) AS a(asset)
 CROSS JOIN (VALUES
-	('INR', 100::numeric), ('PKR', 280), ('BDT', 120), ('AED', 3.67), ('SGD', 1.35), ('MYR', 4.5),
-	('GBP', 0.78), ('THB', 35), ('EUR', 0.92), ('USD', 1), ('CNY', 7.2), ('HKD', 7.8)
+	('INR', 100::numeric), ('PKR', 291.01), ('BDT', 129.77), ('AED', 3.8555), ('SGD', 1.3493), ('MYR', 4.2909),
+	('GBP', 0.7951), ('THB', 35.35), ('EUR', 0.9409), ('USD', 1.0498), ('CNY', 7.0246), ('HKD', 8.2484)
 ) AS c(currency, rate)
 WHERE NOT EXISTS (
 	SELECT 1 FROM p2p_price_history h WHERE h.asset = a.asset AND h.fiat_currency = c.currency
