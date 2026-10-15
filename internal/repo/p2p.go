@@ -44,7 +44,6 @@ var (
 	ErrP2PPaymentAccount = errors.New("configure the selected payment method before trading")
 )
 
-var validP2PPaymentMethods = map[string]bool{"UPI": true, "Bank Transfer": true, "MPESN": true, "NEFT": true, "IMPS": true}
 var p2pUsernamePattern = regexp.MustCompile(`^[A-Za-z0-9_]{3,24}$`)
 var p2pFiatLimitPattern = regexp.MustCompile(`^\d+(?:\.\d{1,2})?$`)
 
@@ -96,14 +95,27 @@ func normalizeP2PAsset(asset string) (string, error) {
 }
 
 func (r *P2PRepo) PriceFor(ctx context.Context, asset string) (*models.P2PPrice, error) {
+	return r.PriceForCurrency(ctx, asset, "INR")
+}
+
+// PriceForCurrency is today's price of one unit of asset in the given fiat
+// currency (one of the catalog's currencies; see p2p_catalog.go).
+func (r *P2PRepo) PriceForCurrency(ctx context.Context, asset, currency string) (*models.P2PPrice, error) {
 	asset, err := normalizeP2PAsset(asset)
 	if err != nil {
 		return nil, err
 	}
+	currency = strings.ToUpper(strings.TrimSpace(currency))
+	if currency == "" {
+		currency = "INR"
+	}
+	if !isSupportedP2PCurrency(currency) {
+		return nil, fmt.Errorf("unsupported P2P currency %q", currency)
+	}
 	var p models.P2PPrice
-	err = r.pool.QueryRow(ctx, `SELECT asset,fiat_currency,price::text,price_date::text,created_at FROM p2p_price_history WHERE asset=$1 AND fiat_currency='INR' AND price_date=CURRENT_DATE ORDER BY created_at DESC LIMIT 1`, asset).Scan(&p.Asset, &p.FiatCurrency, &p.Price, &p.PriceDate, &p.CreatedAt)
+	err = r.pool.QueryRow(ctx, `SELECT asset,fiat_currency,price::text,price_date::text,created_at FROM p2p_price_history WHERE asset=$1 AND fiat_currency=$2 AND price_date=CURRENT_DATE ORDER BY created_at DESC LIMIT 1`, asset, currency).Scan(&p.Asset, &p.FiatCurrency, &p.Price, &p.PriceDate, &p.CreatedAt)
 	if err == pgx.ErrNoRows {
-		return nil, fmt.Errorf("today's %s/INR P2P price has not been entered", asset)
+		return nil, fmt.Errorf("today's %s/%s P2P price has not been entered", asset, currency)
 	}
 	return &p, err
 }
@@ -129,7 +141,7 @@ func p2pFiatValue(amountRaw, price string) (*big.Rat, error) {
 	return value.Quo(value, new(big.Rat).SetInt64(1_000_000)), nil
 }
 
-func validateP2POrderLimits(amountRaw, price, minOrderFiat, maxOrderFiat string) (string, string, error) {
+func validateP2POrderLimits(amountRaw, price, minOrderFiat, maxOrderFiat, currency string) (string, string, error) {
 	total, err := p2pFiatValue(amountRaw, price)
 	if err != nil {
 		return "", "", err
@@ -143,7 +155,7 @@ func validateP2POrderLimits(amountRaw, price, minOrderFiat, maxOrderFiat string)
 	}
 	minOrderFiat, maxOrderFiat = strings.TrimSpace(minOrderFiat), strings.TrimSpace(maxOrderFiat)
 	if !p2pFiatLimitPattern.MatchString(minOrderFiat) || !p2pFiatLimitPattern.MatchString(maxOrderFiat) {
-		return "", "", fmt.Errorf("order limits must be positive INR amounts with up to two decimal places")
+		return "", "", fmt.Errorf("order limits must be positive %s amounts with up to two decimal places", currency)
 	}
 	minimum, minOK := new(big.Rat).SetString(minOrderFiat)
 	maximum, maxOK := new(big.Rat).SetString(maxOrderFiat)
@@ -155,7 +167,7 @@ func validateP2POrderLimits(amountRaw, price, minOrderFiat, maxOrderFiat string)
 		return "", "", fmt.Errorf("minimum order limit cannot exceed maximum order limit")
 	}
 	if maximum.Cmp(roundedTotal) > 0 {
-		return "", "", fmt.Errorf("maximum order limit cannot exceed the ad value of INR %s", totalRounded)
+		return "", "", fmt.Errorf("maximum order limit cannot exceed the ad value of %s %s", currency, totalRounded)
 	}
 	return minOrderFiat, maxOrderFiat, nil
 }
@@ -209,11 +221,11 @@ func validateIdempotencyKey(key string, required bool) (string, error) {
 	return key, nil
 }
 
-func (r *P2PRepo) todayPriceTx(ctx context.Context, tx pgx.Tx, asset string) (string, error) {
+func (r *P2PRepo) todayPriceTx(ctx context.Context, tx pgx.Tx, asset, currency string) (string, error) {
 	var price string
-	err := tx.QueryRow(ctx, `SELECT price::text FROM p2p_price_history WHERE asset=$1 AND fiat_currency='INR' AND price_date=CURRENT_DATE LIMIT 1`, asset).Scan(&price)
+	err := tx.QueryRow(ctx, `SELECT price::text FROM p2p_price_history WHERE asset=$1 AND fiat_currency=$2 AND price_date=CURRENT_DATE LIMIT 1`, asset, currency).Scan(&price)
 	if err == pgx.ErrNoRows {
-		return "", fmt.Errorf("today's %s/INR P2P price has not been entered", asset)
+		return "", fmt.Errorf("today's %s/%s P2P price has not been entered", asset, currency)
 	}
 	return price, err
 }
@@ -451,7 +463,7 @@ func normalizePaymentMethods(methods []string) ([]string, error) {
 	out := make([]string, 0, len(methods))
 	for _, method := range methods {
 		method = strings.TrimSpace(method)
-		if !validP2PPaymentMethods[method] {
+		if _, ok := p2pMethodFiat[method]; !ok {
 			return nil, fmt.Errorf("unsupported payment method %q", method)
 		}
 		if !seen[method] {
@@ -523,6 +535,13 @@ func (r *P2PRepo) CreateListingWithLimits(ctx context.Context, creatorID, side, 
 	if err != nil {
 		return nil, err
 	}
+	// The ad's fiat currency is whatever currency its payment methods belong
+	// to (all selected methods must share one) — there is no separate
+	// currency picker, so the two can never disagree.
+	fiat, err := p2pMethodsCurrency(methods)
+	if err != nil {
+		return nil, err
+	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -545,11 +564,11 @@ func (r *P2PRepo) CreateListingWithLimits(ctx context.Context, creatorID, side, 
 		}
 		established = &username
 	}
-	price, err := r.todayPriceTx(ctx, tx, asset)
+	price, err := r.todayPriceTx(ctx, tx, asset, fiat)
 	if err != nil {
 		return nil, err
 	}
-	minOrderFiat, maxOrderFiat, err = validateP2POrderLimits(amountRaw, price, minOrderFiat, maxOrderFiat)
+	minOrderFiat, maxOrderFiat, err = validateP2POrderLimits(amountRaw, price, minOrderFiat, maxOrderFiat, fiat)
 	if err != nil {
 		return nil, err
 	}
@@ -584,7 +603,7 @@ func (r *P2PRepo) CreateListingWithLimits(ctx context.Context, creatorID, side, 
 		}
 	}
 	var l models.P2PListing
-	err = tx.QueryRow(ctx, `INSERT INTO p2p_listings(seller_id,side,asset,amount_raw,remaining_raw,price,fiat_currency,min_order_fiat,max_order_fiat,payment_method,payment_methods,funding_source,fee_model) VALUES($1,$2,$3,$4,$4,$5,'INR',$6,$7,$8,$9,$10,$11) RETURNING id,seller_id,$12,side,asset,amount_raw::text,remaining_raw::text,price::text,fiat_currency,min_order_fiat::text,max_order_fiat::text,payment_methods,status,0,'0',0,'0',0,created_at,updated_at`, creatorID, side, asset, amountRaw, price, minOrderFiat, maxOrderFiat, methods[0], methods, p2pFundingWallet, p2pFeeModelBI2XUSD, *established).Scan(&l.ID, &l.CreatorID, &l.Username, &l.Side, &l.Asset, &l.AmountRaw, &l.RemainingRaw, &l.Price, &l.FiatCurrency, &l.MinOrderFiat, &l.MaxOrderFiat, &l.PaymentMethods, &l.Status, &l.CompletedOrders, &l.CompletedAmountRaw, &l.CompletedOrders30d, &l.CompletionRate30d, &l.RatedOrders30d, &l.CreatedAt, &l.UpdatedAt)
+	err = tx.QueryRow(ctx, `INSERT INTO p2p_listings(seller_id,side,asset,amount_raw,remaining_raw,price,fiat_currency,min_order_fiat,max_order_fiat,payment_method,payment_methods,funding_source,fee_model) VALUES($1,$2,$3,$4,$4,$5,$13,$6,$7,$8,$9,$10,$11) RETURNING id,seller_id,$12,side,asset,amount_raw::text,remaining_raw::text,price::text,fiat_currency,min_order_fiat::text,max_order_fiat::text,payment_methods,status,0,'0',0,'0',0,created_at,updated_at`, creatorID, side, asset, amountRaw, price, minOrderFiat, maxOrderFiat, methods[0], methods, p2pFundingWallet, p2pFeeModelBI2XUSD, *established, fiat).Scan(&l.ID, &l.CreatorID, &l.Username, &l.Side, &l.Asset, &l.AmountRaw, &l.RemainingRaw, &l.Price, &l.FiatCurrency, &l.MinOrderFiat, &l.MaxOrderFiat, &l.PaymentMethods, &l.Status, &l.CompletedOrders, &l.CompletedAmountRaw, &l.CompletedOrders30d, &l.CompletionRate30d, &l.RatedOrders30d, &l.CreatedAt, &l.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -667,7 +686,7 @@ const p2pListingsMaxLimit = 100
 // asset, when non-empty, must already be normalizeP2PAsset-clean — callers
 // (the API handler) are responsible for validating/uppercasing it before
 // it reaches this filter, same as every other asset-taking repo function.
-func (r *P2PRepo) ListingsPage(ctx context.Context, sellerID, asset string, activeOnly bool, limit, offset int) ([]models.P2PListing, int, error) {
+func (r *P2PRepo) ListingsPage(ctx context.Context, sellerID, asset, currency, paymentMethod string, activeOnly bool, limit, offset int) ([]models.P2PListing, int, error) {
 	if limit <= 0 || limit > p2pListingsMaxLimit {
 		limit = p2pListingsMaxLimit
 	}
@@ -686,6 +705,14 @@ func (r *P2PRepo) ListingsPage(ctx context.Context, sellerID, asset string, acti
 	if asset != "" {
 		args = append(args, asset)
 		whereClause += fmt.Sprintf(" AND l.asset=$%d", len(args))
+	}
+	if currency != "" {
+		args = append(args, currency)
+		whereClause += fmt.Sprintf(" AND l.fiat_currency=$%d", len(args))
+	}
+	if paymentMethod != "" {
+		args = append(args, paymentMethod)
+		whereClause += fmt.Sprintf(" AND $%d = ANY(l.payment_methods)", len(args))
 	}
 	if activeOnly {
 		whereClause += ` AND l.status='ACTIVE' AND l.remaining_raw>0 AND u.p2p_username IS NOT NULL`
@@ -715,11 +742,11 @@ func (r *P2PRepo) ListingsPage(ctx context.Context, sellerID, asset string, acti
 	return out, total, rows.Err()
 }
 
-const orderSelect = `SELECT id,listing_id,seller_id,buyer_id,asset,amount_raw::text,escrow_raw::text,price::text,fiat_currency,gross_amount::text,buyer_fee::text,seller_fee::text,buyer_payable::text,seller_receivable::text,buyer_fee_raw::text,seller_fee_raw::text,buyer_credit_raw::text,seller_debit_raw::text,payment_method,payment_account_name,payment_account_identifier,payment_bank_name,payment_ifsc_code,payment_instructions,status,expires_at,payment_marked_at,buyer_own_account_attested,appeal_available_at,COALESCE(appealed_by,''),COALESCE(appeal_reason,''),appealed_at,updated_at,COALESCE(cancellation_reason,''),completed_at,created_at FROM p2p_orders`
+const orderSelect = `SELECT id,listing_id,seller_id,buyer_id,asset,amount_raw::text,escrow_raw::text,price::text,fiat_currency,gross_amount::text,buyer_fee::text,seller_fee::text,buyer_payable::text,seller_receivable::text,buyer_fee_raw::text,seller_fee_raw::text,buyer_credit_raw::text,seller_debit_raw::text,payment_method,payment_account_name,payment_account_identifier,payment_bank_name,payment_ifsc_code,payment_instructions,status,expires_at,payment_marked_at,buyer_own_account_attested,appeal_available_at,COALESCE(appealed_by,''),COALESCE(appeal_reason,''),appealed_at,updated_at,COALESCE(cancellation_reason,''),completed_at,created_at,payment_details FROM p2p_orders`
 
 func scanOrder(row pgx.Row) (*models.P2POrder, error) {
 	var o models.P2POrder
-	err := row.Scan(&o.ID, &o.ListingID, &o.SellerID, &o.BuyerID, &o.Asset, &o.AmountRaw, &o.EscrowRaw, &o.Price, &o.FiatCurrency, &o.GrossAmount, &o.BuyerFee, &o.SellerFee, &o.BuyerPayable, &o.SellerReceivable, &o.BuyerFeeRaw, &o.SellerFeeRaw, &o.BuyerCreditRaw, &o.SellerDebitRaw, &o.PaymentMethod, &o.PaymentAccountName, &o.PaymentAccountID, &o.PaymentBankName, &o.PaymentIFSCCode, &o.PaymentInstructions, &o.Status, &o.ExpiresAt, &o.PaymentMarkedAt, &o.BuyerOwnAccountAttested, &o.AppealAvailableAt, &o.AppealedBy, &o.AppealReason, &o.AppealedAt, &o.UpdatedAt, &o.CancellationReason, &o.CompletedAt, &o.CreatedAt)
+	err := row.Scan(&o.ID, &o.ListingID, &o.SellerID, &o.BuyerID, &o.Asset, &o.AmountRaw, &o.EscrowRaw, &o.Price, &o.FiatCurrency, &o.GrossAmount, &o.BuyerFee, &o.SellerFee, &o.BuyerPayable, &o.SellerReceivable, &o.BuyerFeeRaw, &o.SellerFeeRaw, &o.BuyerCreditRaw, &o.SellerDebitRaw, &o.PaymentMethod, &o.PaymentAccountName, &o.PaymentAccountID, &o.PaymentBankName, &o.PaymentIFSCCode, &o.PaymentInstructions, &o.Status, &o.ExpiresAt, &o.PaymentMarkedAt, &o.BuyerOwnAccountAttested, &o.AppealAvailableAt, &o.AppealedBy, &o.AppealReason, &o.AppealedAt, &o.UpdatedAt, &o.CancellationReason, &o.CompletedAt, &o.CreatedAt, &o.PaymentDetails)
 	return &o, err
 }
 
@@ -797,7 +824,7 @@ func (r *P2PRepo) CreateOrderWithPayment(ctx context.Context, takerID, listingID
 	minimum, _ := new(big.Rat).SetString(minOrderFiat)
 	maximum, _ := new(big.Rat).SetString(maxOrderFiat)
 	if orderFiat.Cmp(minimum) < 0 || orderFiat.Cmp(maximum) > 0 {
-		return nil, fmt.Errorf("order value must be between INR %s and INR %s", minOrderFiat, maxOrderFiat)
+		return nil, fmt.Errorf("order value must be between %s %s and %s %s", fiat, minOrderFiat, fiat, maxOrderFiat)
 	}
 	remainingAfter := new(big.Int).Sub(new(big.Int).Set(have), want)
 	if remainingAfter.Sign() > 0 {
@@ -816,7 +843,8 @@ func (r *P2PRepo) CreateOrderWithPayment(ctx context.Context, takerID, listingID
 		sellerID, buyerID = takerID, creatorID
 	}
 	var paymentAccountName, paymentAccountID, paymentBankName, paymentIFSCCode, paymentInstructions string
-	if err = tx.QueryRow(ctx, `SELECT account_name,account_identifier,bank_name,ifsc_code,instructions FROM p2p_payment_accounts WHERE user_id=$1 AND method=$2`, sellerID, selectedMethod).Scan(&paymentAccountName, &paymentAccountID, &paymentBankName, &paymentIFSCCode, &paymentInstructions); err == pgx.ErrNoRows {
+	var paymentDetails map[string]string
+	if err = tx.QueryRow(ctx, `SELECT account_name,account_identifier,bank_name,ifsc_code,instructions,details FROM p2p_payment_accounts WHERE user_id=$1 AND method=$2`, sellerID, selectedMethod).Scan(&paymentAccountName, &paymentAccountID, &paymentBankName, &paymentIFSCCode, &paymentInstructions, &paymentDetails); err == pgx.ErrNoRows {
 		return nil, fmt.Errorf("%w: %s", ErrP2PPaymentAccount, selectedMethod)
 	} else if err != nil {
 		return nil, err
@@ -862,7 +890,7 @@ func (r *P2PRepo) CreateOrderWithPayment(ctx context.Context, takerID, listingID
 	if _, err = tx.Exec(ctx, `UPDATE p2p_listings SET remaining_raw=remaining_raw-$2::numeric,status=CASE WHEN remaining_raw-$2::numeric=0 THEN 'FILLED' ELSE status END,updated_at=now() WHERE id=$1`, listingID, amountRaw); err != nil {
 		return nil, err
 	}
-	order, err := r.insertOrder(ctx, tx, listingID, sellerID, buyerID, takerID, asset, amountRaw, buyerFeeRaw, sellerFeeRaw, buyerCreditRaw, sellerDebitRaw, feeModel, price, fiat, selectedMethod, paymentAccountName, paymentAccountID, paymentBankName, paymentIFSCCode, paymentInstructions, key)
+	order, err := r.insertOrder(ctx, tx, listingID, sellerID, buyerID, takerID, asset, amountRaw, buyerFeeRaw, sellerFeeRaw, buyerCreditRaw, sellerDebitRaw, feeModel, price, fiat, selectedMethod, paymentAccountName, paymentAccountID, paymentBankName, paymentIFSCCode, paymentInstructions, paymentDetails, key)
 	if err != nil {
 		return nil, err
 	}
@@ -881,7 +909,10 @@ func (r *P2PRepo) CreateOrderWithPayment(ctx context.Context, takerID, listingID
 	return order, nil
 }
 
-func (r *P2PRepo) insertOrder(ctx context.Context, tx pgx.Tx, listingID, sellerID, buyerID, takerID, asset, amountRaw, buyerFeeRaw, sellerFeeRaw, buyerCreditRaw, sellerDebitRaw, feeModel, price, fiat, method, paymentAccountName, paymentAccountID, paymentBankName, paymentIFSCCode, paymentInstructions, key string) (*models.P2POrder, error) {
+func (r *P2PRepo) insertOrder(ctx context.Context, tx pgx.Tx, listingID, sellerID, buyerID, takerID, asset, amountRaw, buyerFeeRaw, sellerFeeRaw, buyerCreditRaw, sellerDebitRaw, feeModel, price, fiat, method, paymentAccountName, paymentAccountID, paymentBankName, paymentIFSCCode, paymentInstructions string, paymentDetails map[string]string, key string) (*models.P2POrder, error) {
+	if paymentDetails == nil {
+		paymentDetails = map[string]string{}
+	}
 	var dbKey any
 	if key != "" {
 		dbKey = key
@@ -890,10 +921,10 @@ func (r *P2PRepo) insertOrder(ctx context.Context, tx pgx.Tx, listingID, sellerI
 	// than sharing one placeholder — a per-side discount means the two fees
 	// are no longer guaranteed equal (see p2pBI2XUSDSettlement).
 	q := `WITH amounts AS (SELECT round(($6::numeric/1000000)*$12::numeric,8) AS gross)
-	INSERT INTO p2p_orders(listing_id,seller_id,buyer_id,taker_id,asset,amount_raw,escrow_raw,price,fiat_currency,gross_amount,buyer_fee,seller_fee,buyer_payable,seller_receivable,buyer_fee_raw,seller_fee_raw,buyer_credit_raw,seller_debit_raw,fee_model,payment_method,payment_account_name,payment_account_identifier,payment_bank_name,payment_ifsc_code,payment_instructions,buyer_credit,seller_debit,fiat_amount,buyer_fee_fiat,seller_fee_fiat,buyer_pays_fiat,seller_receives_fiat,status,idempotency_key,expires_at)
-	SELECT $1,$2,$3,$4,$5,$6,$10,$12,$13,gross,0,0,gross,gross,$7,$8,$9,$10,$11,$14,$15,$16,$17,$18,$19,$9,$10,gross,0,0,gross,gross,'pending_payment',$20,$21 FROM amounts
-	RETURNING id,listing_id,seller_id,buyer_id,asset,amount_raw::text,escrow_raw::text,price::text,fiat_currency,gross_amount::text,buyer_fee::text,seller_fee::text,buyer_payable::text,seller_receivable::text,buyer_fee_raw::text,seller_fee_raw::text,buyer_credit_raw::text,seller_debit_raw::text,payment_method,payment_account_name,payment_account_identifier,payment_bank_name,payment_ifsc_code,payment_instructions,status,expires_at,payment_marked_at,buyer_own_account_attested,appeal_available_at,COALESCE(appealed_by,''),COALESCE(appeal_reason,''),appealed_at,updated_at,COALESCE(cancellation_reason,''),completed_at,created_at`
-	return scanOrder(tx.QueryRow(ctx, q, listingID, sellerID, buyerID, takerID, asset, amountRaw, buyerFeeRaw, sellerFeeRaw, buyerCreditRaw, sellerDebitRaw, feeModel, price, fiat, method, paymentAccountName, paymentAccountID, paymentBankName, paymentIFSCCode, paymentInstructions, dbKey, time.Now().Add(15*time.Minute)))
+	INSERT INTO p2p_orders(listing_id,seller_id,buyer_id,taker_id,asset,amount_raw,escrow_raw,price,fiat_currency,gross_amount,buyer_fee,seller_fee,buyer_payable,seller_receivable,buyer_fee_raw,seller_fee_raw,buyer_credit_raw,seller_debit_raw,fee_model,payment_method,payment_account_name,payment_account_identifier,payment_bank_name,payment_ifsc_code,payment_instructions,buyer_credit,seller_debit,fiat_amount,buyer_fee_fiat,seller_fee_fiat,buyer_pays_fiat,seller_receives_fiat,status,idempotency_key,expires_at,payment_details)
+	SELECT $1,$2,$3,$4,$5,$6,$10,$12,$13,gross,0,0,gross,gross,$7,$8,$9,$10,$11,$14,$15,$16,$17,$18,$19,$9,$10,gross,0,0,gross,gross,'pending_payment',$20,$21,$22::jsonb FROM amounts
+	RETURNING id,listing_id,seller_id,buyer_id,asset,amount_raw::text,escrow_raw::text,price::text,fiat_currency,gross_amount::text,buyer_fee::text,seller_fee::text,buyer_payable::text,seller_receivable::text,buyer_fee_raw::text,seller_fee_raw::text,buyer_credit_raw::text,seller_debit_raw::text,payment_method,payment_account_name,payment_account_identifier,payment_bank_name,payment_ifsc_code,payment_instructions,status,expires_at,payment_marked_at,buyer_own_account_attested,appeal_available_at,COALESCE(appealed_by,''),COALESCE(appeal_reason,''),appealed_at,updated_at,COALESCE(cancellation_reason,''),completed_at,created_at,payment_details`
+	return scanOrder(tx.QueryRow(ctx, q, listingID, sellerID, buyerID, takerID, asset, amountRaw, buyerFeeRaw, sellerFeeRaw, buyerCreditRaw, sellerDebitRaw, feeModel, price, fiat, method, paymentAccountName, paymentAccountID, paymentBankName, paymentIFSCCode, paymentInstructions, dbKey, time.Now().Add(15*time.Minute), paymentDetails))
 }
 
 func (r *P2PRepo) Orders(ctx context.Context, userID string) ([]models.P2POrder, error) {

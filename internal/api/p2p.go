@@ -60,6 +60,10 @@ type paymentAccountRequest struct {
 	BankName          string `json:"bankName"`
 	IFSCCode          string `json:"ifscCode"`
 	Instructions      string `json:"instructions"`
+	// Fields carries every catalog field for the method keyed by field key
+	// (see repo.P2PCatalog). When present it takes precedence over the
+	// legacy India-shaped fields above, which older clients still send.
+	Fields map[string]string `json:"fields"`
 }
 type orderMessageRequest struct {
 	OrderID string `json:"orderId"`
@@ -99,12 +103,25 @@ func (s *P2PServer) Price(w http.ResponseWriter, r *http.Request) {
 	if asset == "" {
 		asset = "BI2XUSD"
 	}
-	price, err := s.P2P.PriceFor(r.Context(), asset)
+	currency := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("currency")))
+	price, err := s.P2P.PriceForCurrency(r.Context(), asset, currency)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"price": price})
+}
+
+// Catalog: GET /p2p/catalog lists every supported country with its fiat
+// currency, payment methods and the fields each method needs. Public and
+// static, so it is safe to cache aggressively.
+func (s *P2PServer) Catalog(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	writeJSON(w, http.StatusOK, map[string]any{"countries": repo.P2PCatalog()})
 }
 
 // Wallet: GET /p2p/wallet returns the dedicated BI2XUSD P2P wallet.
@@ -196,7 +213,9 @@ func (s *P2PServer) Listings(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 		asset := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("asset")))
-		listings, total, err := s.P2P.ListingsPage(r.Context(), "", asset, true, limit, offset)
+		currency := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("currency")))
+		paymentMethod := strings.TrimSpace(r.URL.Query().Get("paymentMethod"))
+		listings, total, err := s.P2P.ListingsPage(r.Context(), "", asset, currency, paymentMethod, true, limit, offset)
 		if err != nil {
 			s.Log.Error("list p2p listings failed", "err", err)
 			writeError(w, http.StatusInternalServerError, "could not load listings")
@@ -470,7 +489,11 @@ func (s *P2PServer) PaymentAccounts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	account, err := s.P2P.UpsertPaymentAccount(r.Context(), userID, req.Method, req.AccountName, req.AccountIdentifier, req.Instructions, req.BankName, req.IFSCCode)
+	fields := req.Fields
+	if len(fields) == 0 {
+		fields = map[string]string{"accountName": req.AccountName, "identifier": req.AccountIdentifier, "bankName": req.BankName, "ifsc": req.IFSCCode}
+	}
+	account, err := s.P2P.UpsertPaymentAccountFields(r.Context(), userID, req.Method, fields, req.Instructions)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

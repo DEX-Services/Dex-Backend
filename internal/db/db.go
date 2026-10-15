@@ -152,6 +152,7 @@ func New(ctx context.Context, connString string) (*pgxpool.Pool, error) {
 		{"prediction wallet tables", ensurePredictionWalletTables},
 		{"P2P wallet unfund idempotency", ensureP2PWalletUnfundIdempotency},
 		{"SIP/SWP plan tables", ensureSipSwpTables},
+		{"P2P multi-currency support", ensureP2PMultiCurrency},
 	} {
 		slog.Info("running database migration", "migration", migration.name)
 		if _, err := pool.Exec(ctx, migration.sql); err != nil {
@@ -202,7 +203,7 @@ CREATE TABLE IF NOT EXISTS p2p_listings (
 	id UUID PRIMARY KEY DEFAULT gen_random_uuid(), seller_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
 	asset TEXT NOT NULL DEFAULT 'USDC' CHECK (asset IN ('USDC','BI2XUSD')), amount_raw NUMERIC(38,0) NOT NULL CHECK (amount_raw > 0),
 	remaining_raw NUMERIC(38,0) NOT NULL CHECK (remaining_raw >= 0), price NUMERIC(38,8) NOT NULL CHECK (price > 0),
-	fiat_currency TEXT NOT NULL DEFAULT 'INR', payment_method TEXT NOT NULL CHECK (payment_method IN ('UPI', 'Bank Transfer', 'NEFT', 'IMPS')),
+	fiat_currency TEXT NOT NULL DEFAULT 'INR', payment_method TEXT NOT NULL,
 	status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'FILLED', 'CANCELLED')),
 	funding_source TEXT NOT NULL DEFAULT 'P2P_WALLET' CHECK (funding_source IN ('P2P_WALLET', 'MAIN_WALLET_LEGACY')),
 	fee_model TEXT NOT NULL DEFAULT 'BI2XUSD_1PCT_EACH' CHECK (fee_model IN ('LEGACY_FIAT','BI2XUSD_1PCT_EACH')),
@@ -238,12 +239,12 @@ ALTER TABLE p2p_listings ADD CONSTRAINT p2p_listings_order_limits_check CHECK (
 	AND max_order_fiat <= round((amount_raw/1000000)*price,2)
 );
 ALTER TABLE p2p_listings DROP CONSTRAINT IF EXISTS p2p_listings_payment_method_check;
-ALTER TABLE p2p_listings ADD CONSTRAINT p2p_listings_payment_method_check CHECK (payment_method IN ('UPI','Bank Transfer','MPESN','NEFT','IMPS'));
+-- The allowed payment-method set is no longer a CHECK constraint: methods now
+-- span many countries (see repo/p2p_catalog.go, which is the single source of
+-- truth and validates on every write), and re-adding a hard-coded list here on
+-- every boot would fail as soon as a row used a newer method.
 ALTER TABLE p2p_listings DROP CONSTRAINT IF EXISTS p2p_listings_payment_methods_check;
-ALTER TABLE p2p_listings ADD CONSTRAINT p2p_listings_payment_methods_check CHECK (
-	cardinality(payment_methods) > 0
-	AND payment_methods <@ ARRAY['UPI','Bank Transfer','MPESN','NEFT','IMPS']::TEXT[]
-);
+ALTER TABLE p2p_listings ADD CONSTRAINT p2p_listings_payment_methods_check CHECK (cardinality(payment_methods) > 0);
 CREATE INDEX IF NOT EXISTS idx_p2p_listings_active ON p2p_listings (created_at DESC) WHERE status = 'ACTIVE';
 CREATE INDEX IF NOT EXISTS idx_p2p_listings_seller ON p2p_listings (seller_id, created_at DESC);
 CREATE TABLE IF NOT EXISTS p2p_orders (
@@ -373,7 +374,7 @@ UPDATE p2p_orders SET asset = 'BI2XUSD' WHERE asset = 'BIUSDB';
 ALTER TABLE p2p_orders DROP CONSTRAINT IF EXISTS p2p_orders_asset_check;
 ALTER TABLE p2p_orders ADD CONSTRAINT p2p_orders_asset_check CHECK (asset IN ('USDC','BI2XUSD'));
 ALTER TABLE p2p_orders DROP CONSTRAINT IF EXISTS p2p_orders_payment_method_check;
-ALTER TABLE p2p_orders ADD CONSTRAINT p2p_orders_payment_method_check CHECK (payment_method IN ('UPI','Bank Transfer','MPESN','NEFT','IMPS','upi','bank_transfer','neft','imps','qr','test_payment'));
+-- (no CHECK re-added: payment methods are validated against repo/p2p_catalog.go)
 ALTER TABLE p2p_orders DROP CONSTRAINT IF EXISTS p2p_orders_status_check;
 UPDATE p2p_orders SET status='completed',completed_at=COALESCE(completed_at,created_at),escrow_raw=0
 	WHERE status='COMPLETED';
@@ -473,7 +474,7 @@ INSERT INTO p2p_admin_wallet_balances(asset) VALUES('BI2XUSD') ON CONFLICT(asset
 CREATE TABLE IF NOT EXISTS p2p_payment_accounts (
 	id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-	method TEXT NOT NULL CHECK (method IN ('UPI','Bank Transfer','MPESN','NEFT','IMPS')),
+	method TEXT NOT NULL,
 	account_name TEXT NOT NULL CHECK (char_length(account_name) BETWEEN 2 AND 100),
 	account_identifier TEXT NOT NULL CHECK (char_length(account_identifier) BETWEEN 2 AND 200),
 	bank_name TEXT NOT NULL DEFAULT '',
@@ -1656,4 +1657,36 @@ DROP INDEX IF EXISTS user_balances_user_id_uidx;
 CREATE UNIQUE INDEX IF NOT EXISTS user_balances_user_id_market_uidx ON user_balances (user_id, market_type);
 
 CREATE INDEX IF NOT EXISTS user_balances_market_type_idx ON user_balances (market_type);
+`
+
+
+// ensureP2PMultiCurrency extends P2P beyond INR/India: free-form per-method
+// account details (a country's bank/wallet fields differ), a snapshot of those
+// details on each order, and default prices for every supported currency.
+//
+// The set of valid payment methods is defined in repo/p2p_catalog.go and is
+// enforced there, not by CHECK constraints (see ensureP2PTables), so the old
+// method CHECKs are dropped here for databases created before that change.
+//
+// Seed rates are the price of one pegged stable unit (BI2XUSD/USDT/USDC) per
+// currency. India's 100 is the platform's own rate; the rest are
+// placeholder, roughly-market values that MUST be reviewed/updated before real
+// trading — like INR they exist for today only, so any currency whose price
+// isn't entered for the current date rejects new ads with "today's price has
+// not been entered". Keep this currency list in sync with p2p_catalog.go.
+const ensureP2PMultiCurrency = `
+ALTER TABLE p2p_listings DROP CONSTRAINT IF EXISTS p2p_listings_payment_method_check;
+ALTER TABLE p2p_orders DROP CONSTRAINT IF EXISTS p2p_orders_payment_method_check;
+ALTER TABLE p2p_payment_accounts DROP CONSTRAINT IF EXISTS p2p_payment_accounts_method_check;
+ALTER TABLE p2p_payment_accounts ADD COLUMN IF NOT EXISTS details JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE p2p_orders ADD COLUMN IF NOT EXISTS payment_details JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+INSERT INTO p2p_price_history (asset, fiat_currency, price, price_date)
+SELECT a.asset, c.currency, c.rate, CURRENT_DATE
+FROM (VALUES ('BI2XUSD'), ('USDT'), ('USDC')) AS a(asset)
+CROSS JOIN (VALUES
+	('INR', 100::numeric), ('PKR', 280), ('BDT', 120), ('AED', 3.67), ('SGD', 1.35), ('MYR', 4.5),
+	('GBP', 0.78), ('THB', 35), ('EUR', 0.92), ('USD', 1), ('CNY', 7.2), ('HKD', 7.8)
+) AS c(currency, rate)
+ON CONFLICT (asset, fiat_currency, price_date) DO NOTHING;
 `

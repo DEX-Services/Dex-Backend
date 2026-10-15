@@ -198,7 +198,7 @@ func TestP2PWalletBI2XUSDEscrowSuccess(t *testing.T) {
 		if method == "Bank Transfer" || method == "NEFT" || method == "IMPS" {
 			bankName, ifscCode = "Test Bank", "TEST0123456"
 		}
-		if _, err = p2p.UpsertPaymentAccount(ctx, sellerID, method, "Seller BI2XUSD", "payment-id", "", bankName, ifscCode); err != nil {
+		if _, err = p2p.UpsertPaymentAccount(ctx, sellerID, method, "Seller BI2XUSD", testPaymentIdentifier(method), "", bankName, ifscCode); err != nil {
 			t.Fatalf("configure %s account: %v", method, err)
 		}
 	}
@@ -265,7 +265,7 @@ func TestP2PBuyAdUsesTakerAsSeller(t *testing.T) {
 		if method == "Bank Transfer" || method == "NEFT" || method == "IMPS" {
 			bankName, ifscCode = "Test Bank", "TEST0123456"
 		}
-		if _, err := p2p.UpsertPaymentAccount(ctx, takerSellerID, method, "Taker Seller", "payment-id", "", bankName, ifscCode); err != nil {
+		if _, err := p2p.UpsertPaymentAccount(ctx, takerSellerID, method, "Taker Seller", testPaymentIdentifier(method), "", bankName, ifscCode); err != nil {
 			t.Fatalf("configure taker %s account: %v", method, err)
 		}
 	}
@@ -608,4 +608,17 @@ func p2pTestPool(t *testing.T) *pgxpool.Pool {
 		admin.Close()
 	})
 	return pool
+}
+
+// testPaymentIdentifier returns an identifier that passes the catalog's
+// per-method validation (UPI needs an @, India bank methods need digits).
+func testPaymentIdentifier(method string) string {
+	switch method {
+	case "UPI":
+		return "tester@upi"
+	case "Bank Transfer", "NEFT", "IMPS", "RTGS":
+		return "123456789012"
+	default:
+		return "payment-id"
+	}
 }

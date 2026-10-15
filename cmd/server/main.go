@@ -292,6 +292,7 @@ func main() {
 	mux.HandleFunc("/admin/engine-backfill", walletSrv.AdminEngineBackfill)
 	mux.HandleFunc("/internal/engine-backfill", walletSrv.InternalEngineBackfill)
 	mux.HandleFunc("/p2p/price", p2pSrv.Price)
+	mux.HandleFunc("/p2p/catalog", p2pSrv.Catalog)
 	mux.HandleFunc("/p2p/wallet", p2pSrv.Wallet)
 	mux.HandleFunc("/p2p/profile", p2pSrv.Profile)
 	mux.HandleFunc("/p2p/fee-rates", p2pSrv.FeeRates)

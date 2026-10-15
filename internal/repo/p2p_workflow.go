@@ -29,7 +29,7 @@ func (r *P2PRepo) Order(ctx context.Context, userID, orderID string) (*models.P2
 }
 
 func (r *P2PRepo) PaymentAccounts(ctx context.Context, userID string) ([]models.P2PPaymentAccount, error) {
-	rows, err := r.pool.Query(ctx, `SELECT id::text,method,account_name,account_identifier,bank_name,ifsc_code,instructions,created_at,updated_at FROM p2p_payment_accounts WHERE user_id=$1 ORDER BY method`, userID)
+	rows, err := r.pool.Query(ctx, `SELECT id::text,method,account_name,account_identifier,bank_name,ifsc_code,instructions,details,created_at,updated_at FROM p2p_payment_accounts WHERE user_id=$1 ORDER BY method`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +37,7 @@ func (r *P2PRepo) PaymentAccounts(ctx context.Context, userID string) ([]models.
 	out := []models.P2PPaymentAccount{}
 	for rows.Next() {
 		var account models.P2PPaymentAccount
-		if err = rows.Scan(&account.ID, &account.Method, &account.AccountName, &account.AccountIdentifier, &account.BankName, &account.IFSCCode, &account.Instructions, &account.CreatedAt, &account.UpdatedAt); err != nil {
+		if err = rows.Scan(&account.ID, &account.Method, &account.AccountName, &account.AccountIdentifier, &account.BankName, &account.IFSCCode, &account.Instructions, &account.Details, &account.CreatedAt, &account.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, account)
@@ -45,35 +45,42 @@ func (r *P2PRepo) PaymentAccounts(ctx context.Context, userID string) ([]models.
 	return out, rows.Err()
 }
 
+// UpsertPaymentAccount is the original India-shaped entry point (holder name,
+// one identifier, optional bank name + IFSC); it maps those onto the
+// catalog's field keys and defers to UpsertPaymentAccountFields.
 func (r *P2PRepo) UpsertPaymentAccount(ctx context.Context, userID, method, name, identifier, instructions, bankName, ifscCode string) (*models.P2PPaymentAccount, error) {
+	return r.UpsertPaymentAccountFields(ctx, userID, method, map[string]string{
+		"accountName": name, "identifier": identifier, "bankName": bankName, "ifsc": ifscCode,
+	}, instructions)
+}
+
+// UpsertPaymentAccountFields validates fields against the method's catalog
+// definition (see p2p_catalog.go) and saves them. accountName, identifier,
+// bankName and ifsc land in their own columns; every other field goes into the
+// details JSONB column.
+func (r *P2PRepo) UpsertPaymentAccountFields(ctx context.Context, userID, method string, fields map[string]string, instructions string) (*models.P2PPaymentAccount, error) {
 	methods, err := normalizePaymentMethods([]string{method})
 	if err != nil {
 		return nil, err
 	}
-	name, identifier, instructions = strings.TrimSpace(name), strings.TrimSpace(identifier), strings.TrimSpace(instructions)
-	bankName, ifscCode = strings.TrimSpace(bankName), strings.ToUpper(strings.TrimSpace(ifscCode))
-	if len(name) < 2 || len(name) > 100 {
-		return nil, fmt.Errorf("account name must be 2-100 characters")
-	}
-	if len(identifier) < 2 || len(identifier) > 200 {
-		return nil, fmt.Errorf("payment identifier must be 2-200 characters")
-	}
+	instructions = strings.TrimSpace(instructions)
 	if len(instructions) > 500 {
 		return nil, fmt.Errorf("payment instructions must be at most 500 characters")
 	}
-	bankMethod := methods[0] == "Bank Transfer" || methods[0] == "NEFT" || methods[0] == "IMPS"
-	if bankMethod {
-		if len(bankName) < 2 || len(bankName) > 100 {
-			return nil, fmt.Errorf("bank name must be 2-100 characters")
+	clean, err := validateP2PPaymentFields(methods[0], fields)
+	if err != nil {
+		return nil, err
+	}
+	details := map[string]string{}
+	for key, value := range clean {
+		switch key {
+		case "accountName", "identifier", "bankName", "ifsc":
+		default:
+			details[key] = value
 		}
-		if !ifscPattern.MatchString(ifscCode) {
-			return nil, fmt.Errorf("enter a valid 11-character IFSC code")
-		}
-	} else {
-		bankName, ifscCode = "", ""
 	}
 	var account models.P2PPaymentAccount
-	err = r.pool.QueryRow(ctx, `INSERT INTO p2p_payment_accounts(user_id,method,account_name,account_identifier,bank_name,ifsc_code,instructions) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_id,method) DO UPDATE SET account_name=EXCLUDED.account_name,account_identifier=EXCLUDED.account_identifier,bank_name=EXCLUDED.bank_name,ifsc_code=EXCLUDED.ifsc_code,instructions=EXCLUDED.instructions,updated_at=now() RETURNING id::text,method,account_name,account_identifier,bank_name,ifsc_code,instructions,created_at,updated_at`, userID, methods[0], name, identifier, bankName, ifscCode, instructions).Scan(&account.ID, &account.Method, &account.AccountName, &account.AccountIdentifier, &account.BankName, &account.IFSCCode, &account.Instructions, &account.CreatedAt, &account.UpdatedAt)
+	err = r.pool.QueryRow(ctx, `INSERT INTO p2p_payment_accounts(user_id,method,account_name,account_identifier,bank_name,ifsc_code,instructions,details) VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb) ON CONFLICT(user_id,method) DO UPDATE SET account_name=EXCLUDED.account_name,account_identifier=EXCLUDED.account_identifier,bank_name=EXCLUDED.bank_name,ifsc_code=EXCLUDED.ifsc_code,instructions=EXCLUDED.instructions,details=EXCLUDED.details,updated_at=now() RETURNING id::text,method,account_name,account_identifier,bank_name,ifsc_code,instructions,details,created_at,updated_at`, userID, methods[0], clean["accountName"], clean["identifier"], clean["bankName"], clean["ifsc"], instructions, details).Scan(&account.ID, &account.Method, &account.AccountName, &account.AccountIdentifier, &account.BankName, &account.IFSCCode, &account.Instructions, &account.Details, &account.CreatedAt, &account.UpdatedAt)
 	return &account, err
 }
 
