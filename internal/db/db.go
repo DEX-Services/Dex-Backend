@@ -96,16 +96,18 @@ func New(ctx context.Context, connString string) (*pgxpool.Pool, error) {
 	// to the shared limit on larger deploy hosts — exactly what caused
 	// repeated "remaining connection slots are reserved for roles with the
 	// SUPERUSER attribute" exhaustion the same day the limit dropped.
-	// matching-engine caps at 6, bots at 4, prediction-service at 4
+	// matching-engine caps at 6, bots at 3, prediction-service at 3
 	// (previously completely uncapped — a second real contributor to that
 	// exhaustion, not just this service); backend (heaviest HTTP/auth
-	// traffic) gets 10, leaving 1 connection of headroom under the shared
-	// limit for a manual psql/diagnostic session.
+	// traffic) gets 8: 8+6+3+3 = 20, leaving 5 of the 25 for Aiven's reserved
+	// slots and manual psql/diagnostic sessions.
 	cfg, err := pgxpool.ParseConfig(connString)
 	if err != nil {
 		return nil, err
 	}
-	cfg.MaxConns = 10
+	cfg.MaxConns = 8
+	// Release idle connections quickly so they don't sit against the limit.
+	cfg.MaxConnIdleTime = 30 * time.Second
 	// Safe behind PgBouncer in transaction mode: cache statement
 	// descriptions client-side instead of server-side prepared statements
 	// (which a transaction-mode pooler can't pin to one backend connection).
