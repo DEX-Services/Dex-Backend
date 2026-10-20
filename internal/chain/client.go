@@ -14,6 +14,7 @@ import (
 const dexVaultABIJSON = `[
 	{"type":"event","name":"Deposit","inputs":[
 		{"name":"user","type":"address","indexed":true},
+		{"name":"token","type":"address","indexed":true},
 		{"name":"amount","type":"uint256","indexed":false},
 		{"name":"timestamp","type":"uint256","indexed":false}
 	]},
@@ -43,15 +44,35 @@ const erc20ABIJSON = `[
 ]`
 
 type Client struct {
-	ETH          *ethclient.Client
+	ETH *ethclient.Client
+	// TokenAddress is the on-chain token the treasury signer withdraws
+	// (submitTx's own ERC20 transfer call in signer.go) — withdrawals stay
+	// single-token (USDC) for now even as deposits become multi-token, so
+	// this is kept distinct from the deposit-side token map below rather
+	// than repurposed for both.
 	VaultAddress common.Address
 	TokenAddress common.Address
 	VaultABI     abi.ABI
 	TokenABI     abi.ABI
 	DepositTopic common.Hash
+	// DepositTokenLabels maps each on-chain token address DexVault has been
+	// configured to accept (via its owner-only setSupportedToken call — see
+	// dex-contracts/contracts/DexVault.sol) to the real on-chain asset
+	// label the listener should record in InsertDeposit's audit trail
+	// (e.g. "USDC", "USDT"). Every one of these assets is pegged 1:1 to the
+	// platform's own internal stable BI2XUSD, which is always what actually
+	// gets credited (see handleDeposit) regardless of which of these was
+	// deposited — this map only decides the deposit's own label, not what
+	// it credits.
+	DepositTokenLabels map[common.Address]string
 }
 
-func NewClient(ctx context.Context, rpcURL, vaultAddress, tokenAddress string) (*Client, error) {
+// NewClient's tokenLabels maps each additionally-supported deposit token's
+// address to its label (e.g. {"0x...": "USDT"}) — USDC is always included
+// automatically via usdcAddress, kept as its own required parameter since
+// every existing deployment already configures it and it's also the
+// withdrawal-side TokenAddress.
+func NewClient(ctx context.Context, rpcURL, vaultAddress, usdcAddress string, tokenLabels map[string]string) (*Client, error) {
 	eth, err := ethclient.DialContext(ctx, rpcURL)
 	if err != nil {
 		return nil, err
@@ -66,12 +87,18 @@ func NewClient(ctx context.Context, rpcURL, vaultAddress, tokenAddress string) (
 		return nil, err
 	}
 
+	depositLabels := map[common.Address]string{common.HexToAddress(usdcAddress): "USDC"}
+	for addr, label := range tokenLabels {
+		depositLabels[common.HexToAddress(addr)] = label
+	}
+
 	return &Client{
-		ETH:          eth,
-		VaultAddress: common.HexToAddress(vaultAddress),
-		TokenAddress: common.HexToAddress(tokenAddress),
-		VaultABI:     parsedVaultABI,
-		TokenABI:     parsedTokenABI,
-		DepositTopic: parsedVaultABI.Events["Deposit"].ID,
+		ETH:                eth,
+		VaultAddress:       common.HexToAddress(vaultAddress),
+		TokenAddress:       common.HexToAddress(usdcAddress),
+		VaultABI:           parsedVaultABI,
+		TokenABI:           parsedTokenABI,
+		DepositTopic:       parsedVaultABI.Events["Deposit"].ID,
+		DepositTokenLabels: depositLabels,
 	}, nil
 }

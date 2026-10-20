@@ -19,12 +19,12 @@ import (
 const (
 	cursorKey    = "dexvault_deposit"
 	pollInterval = 15 * time.Second
-	// tokenLabel is the real on-chain asset the vault contract actually
-	// receives — kept for an honest ledger audit trail (see InsertDeposit).
-	tokenLabel = "USDC"
-	// creditTokenLabel is what the deposit actually credits: the platform's
-	// internal stable quote currency, pegged 1:1 to tokenLabel. Every
-	// market's quote leg trades in BI2XUSD, not the raw deposited asset.
+	// creditTokenLabel is what every deposit actually credits: the
+	// platform's internal stable quote currency, pegged 1:1 to whichever
+	// real on-chain asset (USDC, USDT, ...) was actually deposited — see
+	// Client.DepositTokenLabels for how the deposited asset's own label is
+	// determined. Every market's quote leg trades in BI2XUSD, not the raw
+	// deposited asset, so this never varies by token.
 	creditTokenLabel = "BI2XUSD"
 	// maxBlockRange stays under Fuji's public RPC eth_getLogs cap (2048 blocks per call).
 	maxBlockRange = 2000
@@ -101,6 +101,29 @@ func (l *Listener) poll(ctx context.Context) error {
 
 func (l *Listener) handleDeposit(ctx context.Context, vLog types.Log) error {
 	userAddr := common.HexToAddress(vLog.Topics[1].Hex())
+	// `token` is the event's second indexed field (Topics[0] is the event
+	// signature itself, Topics[1] is `user`) — previously this backend's
+	// local dexVaultABIJSON didn't declare `token` as a Deposit field at
+	// all (stale copy of an earlier, USDC-only version of the real
+	// contract — see DexVault.sol, whose actual deployed event signature
+	// always included it), so every deposit got hardcoded to the tokenLabel
+	// constant regardless of which token was actually deposited. Reading it
+	// from Topics directly (not UnpackIntoInterface, which only sees
+	// non-indexed fields in vLog.Data) is what makes a second supported
+	// token (e.g. USDT, once registered via the vault owner's
+	// setSupportedToken call) show up correctly in the audit trail instead
+	// of being silently mislabeled as USDC.
+	tokenAddr := common.HexToAddress(vLog.Topics[2].Hex())
+	tokenLabel, known := l.Client.DepositTokenLabels[tokenAddr]
+	if !known {
+		// A Deposit event for a token this backend doesn't have a label
+		// for — e.g. newly setSupportedToken'd on-chain before this
+		// service's config caught up. Record it honestly with the raw
+		// address rather than guessing, and skip the engine credit: we
+		// don't know this is actually pegged 1:1 to BI2XUSD.
+		l.Log.Error("deposit event for unrecognized token", "token", tokenAddr.Hex(), "tx", vLog.TxHash.Hex())
+		tokenLabel = tokenAddr.Hex()
+	}
 
 	var event struct {
 		Amount    *big.Int
@@ -120,6 +143,13 @@ func (l *Listener) handleDeposit(ctx context.Context, vLog types.Log) error {
 
 	if err := l.Ledger.InsertDeposit(ctx, user.ID, userAddr.Hex(), tokenLabel, creditTokenLabel, event.Amount.String(), vLog.TxHash.Hex()); err != nil {
 		return err
+	}
+
+	if !known {
+		// Audited but not credited — see the comment above on why an
+		// unrecognized token's deposit can't safely be assumed 1:1 with
+		// BI2XUSD.
+		return nil
 	}
 
 	// event.Amount is the raw on-chain amount (6-decimal scale, same as this

@@ -191,7 +191,17 @@ func main() {
 	go sipSwpSrv.RunSipSwpWorker(ctx)
 
 	if vaultAddress := os.Getenv("DEXVAULT_ADDRESS"); vaultAddress != "" {
-		chainClient, err := chain.NewClient(ctx, os.Getenv("FUJI_RPC_URL"), vaultAddress, os.Getenv("USDC_ADDRESS"))
+		// Additional deposit tokens beyond USDC (which chain.NewClient
+		// always includes via its own usdcAddress parameter) — each must
+		// already be registered on-chain via DexVault's owner-only
+		// setSupportedToken call, or depositToken() rejects it regardless
+		// of anything configured here. USDT_ADDRESS is optional; unset
+		// means deposits stay USDC-only, same as before this map existed.
+		depositTokenLabels := map[string]string{}
+		if usdtAddress := os.Getenv("USDT_ADDRESS"); usdtAddress != "" {
+			depositTokenLabels[usdtAddress] = "USDT"
+		}
+		chainClient, err := chain.NewClient(ctx, os.Getenv("FUJI_RPC_URL"), vaultAddress, os.Getenv("USDC_ADDRESS"), depositTokenLabels)
 		if err != nil {
 			slog.Error("failed to connect to Fuji RPC", "err", err)
 			os.Exit(1)
