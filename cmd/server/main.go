@@ -346,6 +346,9 @@ func main() {
 	mux.HandleFunc("/staking/positions", stakingSrv.Positions)
 	mux.HandleFunc("/staking/history", stakingSrv.History)
 
+	rewards := &api.Rewards{Server: srv, Pool: pool}
+	mux.HandleFunc("/rewards", rewards.Public)
+	mux.HandleFunc("/admin/rewards", rewards.Admin)
 	mux.HandleFunc("/sip/plans", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			sipSwpSrv.ListPlans(w, r)

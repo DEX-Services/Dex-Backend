@@ -16,6 +16,12 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 CREATE SEQUENCE IF NOT EXISTS dex_user_seq;
 
+CREATE TABLE IF NOT EXISTS reward_campaign (
+    singleton BOOLEAN PRIMARY KEY DEFAULT true CHECK (singleton),
+    terms JSONB NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+
 CREATE TABLE IF NOT EXISTS users (
 	id TEXT PRIMARY KEY DEFAULT ('DEXUSER_' || nextval('dex_user_seq')),
 	wallet_address TEXT NOT NULL UNIQUE,
