@@ -1679,3 +1679,19 @@ func (r *LedgerRepo) TransactionHistory(ctx context.Context, userID, kind string
 	}
 	return out, rows.Err()
 }
+
+// CreditRewardTx posts a voucher in the same transaction that consumes it.
+func (r *LedgerRepo) CreditRewardTx(ctx context.Context, tx pgx.Tx, uid, raw string) error {
+	if err := r.creditBalanceTx(ctx, tx, uid, "USDC", raw); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO ledger_entries(user_id,wallet_address,kind,token,amount,status)
+ SELECT id,wallet_address,'reward','USDC',$2::numeric,'confirmed' FROM users WHERE id=$1`, uid, raw)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return pgx.ErrNoRows
+	}
+	return nil
+}

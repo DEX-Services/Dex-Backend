@@ -30,6 +30,17 @@ CREATE TABLE IF NOT EXISTS users (
 	last_login_at TIMESTAMPTZ
 );
 
+CREATE TABLE IF NOT EXISTS reward_activations (
+ user_id TEXT REFERENCES users(id),
+ campaign_id TEXT NOT NULL,
+ terms JSONB NOT NULL,
+ tier INTEGER NOT NULL,
+ activated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+ claimed_at TIMESTAMPTZ,
+ bonus_raw NUMERIC(38,0),
+ PRIMARY KEY(user_id,campaign_id)
+);
+
 CREATE TABLE IF NOT EXISTS user_sessions (
 	id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
