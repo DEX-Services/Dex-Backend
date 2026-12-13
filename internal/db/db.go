@@ -22,6 +22,16 @@ CREATE TABLE IF NOT EXISTS reward_campaign (
     revision INTEGER NOT NULL DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS reward_campaigns (
+    campaign_id TEXT PRIMARY KEY,
+    terms JSONB NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+INSERT INTO reward_campaigns(campaign_id,terms,revision)
+SELECT terms->>'ID',terms,revision FROM reward_campaign
+WHERE coalesce(terms->>'ID','') <> ''
+ON CONFLICT DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS users (
 	id TEXT PRIMARY KEY DEFAULT ('DEXUSER_' || nextval('dex_user_seq')),
 	wallet_address TEXT NOT NULL UNIQUE,

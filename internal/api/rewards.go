@@ -28,6 +28,10 @@ type campaign struct {
 	Tiers                        []rewardTier
 }
 
+func (c campaign) live(today string) bool {
+	return c.Published && today >= c.Start && today <= c.End && c.valid()
+}
+
 func (c campaign) valid() bool {
 	for _, v := range []string{c.Start, c.End} {
 		if _, err := time.Parse(time.DateOnly, v); err != nil {
@@ -71,8 +75,12 @@ func (s *Rewards) Admin(w http.ResponseWriter, r *http.Request) {
 	}
 	data, _ := json.Marshal(offer)
 	var rev int
-	err := s.Pool.QueryRow(r.Context(), `INSERT INTO reward_campaign(terms) VALUES ($1)
-ON CONFLICT(singleton) DO UPDATE SET terms=excluded.terms,revision=reward_campaign.revision+1 WHERE reward_campaign.revision=$2 RETURNING revision`, data, offer.Revision).Scan(&rev)
+	var err error
+	if offer.Revision == 0 {
+		err = s.Pool.QueryRow(r.Context(), `INSERT INTO reward_campaigns(campaign_id,terms) VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING revision`, offer.ID, data).Scan(&rev)
+	} else {
+		err = s.Pool.QueryRow(r.Context(), `UPDATE reward_campaigns SET terms=$2,revision=revision+1 WHERE campaign_id=$1 AND revision=$3 RETURNING revision`, offer.ID, data, offer.Revision).Scan(&rev)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, 409, "Offer changed. Reload before editing.")
 		return
@@ -170,27 +178,41 @@ func (s *Rewards) Public(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(ctx)
-	var c campaign
-	var rev int
-	err = tx.QueryRow(ctx, "SELECT terms,revision FROM reward_campaign FOR SHARE").Scan(&c, &rev)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	admin := r.URL.Path == "/admin/rewards"
+	now := time.Now().UTC()
+	today := now.Format(time.DateOnly)
+	catalog, err := tx.Query(ctx, `SELECT terms,revision FROM reward_campaigns ORDER BY terms->>'End',campaign_id FOR SHARE`)
+	if err != nil {
 		fail()
 		return
 	}
-	c.Revision = rev
-	res := map[string]any{}
-	if r.URL.Path == "/admin/rewards" {
-		if rev > 0 {
-			res["offer"] = c
+	offers := []campaign{}
+	var c campaign
+	for catalog.Next() {
+		var current campaign
+		if catalog.Scan(&current, &current.Revision) != nil {
+			catalog.Close()
+			fail()
+			return
 		}
-		writeJSON(w, 200, res)
+		if admin || current.live(today) {
+			offers = append(offers, current)
+			if current.ID == a.ID {
+				c = current
+			}
+		}
+	}
+	if catalog.Err() != nil {
+		fail()
 		return
 	}
-	now := time.Now().UTC()
-	today := now.Format(time.DateOnly)
-	available := c.Published && c.valid() && today >= c.Start && today <= c.End
-	if available {
-		res["offer"] = c
+	res := map[string]any{"offers": offers}
+	if len(offers) > 0 {
+		res["offer"] = offers[0]
+	}
+	if admin {
+		writeJSON(w, 200, res)
+		return
 	}
 	claims, ok := s.authenticate(r)
 	if !ok || claims.UserID == adminLoginID {
@@ -207,10 +229,17 @@ func (s *Rewards) Public(w http.ResponseWriter, r *http.Request) {
 		fail()
 		return
 	}
-	eligible := available && joined.UTC().Format(time.DateOnly) >= c.Start
-	res["joined"] = eligible
+	signup := joined.UTC().Format(time.DateOnly)
+	eligible := map[string]bool{}
+	for _, o := range offers {
+		eligible[o.ID] = signup >= o.Start && signup <= o.End
+	}
+	res["eligible"] = eligible
+	if len(offers) > 0 {
+		res["joined"] = eligible[offers[0].ID]
+	}
 	if a.Action == "activate" {
-		if !eligible || c.ID != a.ID || rev != a.Revision || a.Tier == nil || *a.Tier < 0 || *a.Tier >= len(c.Tiers) {
+		if !eligible[a.ID] || c.ID != a.ID || c.Revision != a.Revision || a.Tier == nil || *a.Tier < 0 || *a.Tier >= len(c.Tiers) {
 			writeError(w, 409, "Offer unavailable or changed. Refresh rewards.")
 			return
 		}

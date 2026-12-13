@@ -51,3 +51,19 @@ func TestRewardsExpiry(t *testing.T) {
 		t.Fatal(p.Status)
 	}
 }
+
+func TestConcurrentCampaigns(t *testing.T) {
+	n := decimal.NewFromInt
+	a := campaign{ID: "first", Title: "First", Published: true, Start: "2026-12-01", End: "2026-12-15", TradeDays: 7, ClaimDays: 7, Asset: "USDC", Tiers: []rewardTier{{n(100), n(500), n(5), n(20000)}}}
+	b := a
+	b.ID = "second"
+	b.Start = "2026-12-15"
+	b.End = "2026-12-21"
+	if !a.live(b.Start) || !b.live(a.End) || a.live(b.End) || b.live(a.Start) {
+		t.Fatal("campaign windows must be independent and inclusive")
+	}
+	b.Published = false
+	if b.live(a.End) || !a.live(a.End) {
+		t.Fatal("hiding one offer must not affect others")
+	}
+}
