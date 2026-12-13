@@ -271,6 +271,7 @@ func main() {
 	mux.HandleFunc("/partner/login", partnerSrv.Login)
 	mux.HandleFunc("/partner/profit", partnerSrv.Profit)
 	mux.HandleFunc("/wallet/balance", walletSrv.Balance)
+	mux.HandleFunc("/wallet/transactions", walletSrv.TransactionHistory)
 	mux.HandleFunc("/wallet/balances-by-area", walletSrv.BalancesByArea)
 	mux.HandleFunc("/wallet/withdraw-request", walletSrv.WithdrawRequest)
 	mux.HandleFunc("/wallet/swap", walletSrv.Swap)

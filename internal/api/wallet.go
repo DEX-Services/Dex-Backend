@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1373,4 +1374,42 @@ func (s *WalletServer) InternalSettleFee(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "fee settled"})
+}
+
+// TransactionHistory lists external ledger entries for the authenticated user.
+func (s *WalletServer) TransactionHistory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	claims, ok := s.authenticate(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "not authenticated")
+		return
+	}
+	offset := 0
+	if value := r.URL.Query().Get("offset"); value != "" {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid offset")
+			return
+		}
+		offset = n
+	}
+	kind := r.URL.Query().Get("kind")
+	if kind != "" && kind != "deposit" && kind != "withdrawal_request" {
+		writeError(w, http.StatusBadRequest, "invalid kind")
+		return
+	}
+	entries, err := s.Ledger.TransactionHistory(r.Context(), claims.UserID, kind, 51, offset)
+	if err != nil {
+		s.Log.Error("transaction history lookup failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "could not load transaction history")
+		return
+	}
+	hasMore := len(entries) > 50
+	if hasMore {
+		entries = entries[:50]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"transactions": entries, "hasMore": hasMore})
 }

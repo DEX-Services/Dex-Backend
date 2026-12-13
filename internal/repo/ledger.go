@@ -26,9 +26,8 @@ var assetColumns = map[string]string{
 	"USDT": `"USDT"`,
 	// BI2XUSD is the platform's internal stable quote currency, pegged 1:1 to
 	// USDT — it has no on-chain contract of its own. Every market's quote
-	// leg trades in BI2XUSD, not USDT; a real USDT/USDC deposit is credited as
-	// BI2XUSD at 1:1 (see chain.Listener.handleDeposit). USDT/USDC columns are
-	// kept only as the deposit-intake ledger, not as tradable balances.
+	// leg trades in BI2XUSD, but USDC and USDT remain separate spot assets until
+	// the user explicitly swaps them.
 	"BI2XUSD": `"BI2XUSD"`,
 	// BI2X: base asset for the BI2X-BI2XUSD spot/futures pair (added
 	// 2026-09-12) — same shape as BTC.
@@ -361,6 +360,7 @@ func (r *LedgerRepo) pendingWithdrawalHoldTx(ctx context.Context, tx pgx.Tx, use
 	}
 	return hold, nil
 }
+
 // LockBalance reserves amountRaw of asset for userID in the SPOT pool.
 // Deprecated for engine-driven trading locks in favor of LockBalanceMarket —
 // kept as the SPOT-only convenience wrapper most non-trading callers want.
@@ -1083,13 +1083,9 @@ func (r *LedgerRepo) SwapBalance(ctx context.Context, userID, sourceAsset, sourc
 }
 
 // InsertDeposit records a confirmed on-chain deposit and credits the user's
-// tradable balance in creditToken at 1:1. token (what actually arrived
-// on-chain, e.g. "USDC") and creditToken (what gets credited, e.g. "BI2XUSD")
-// can differ: every market's quote leg trades in BI2XUSD, the platform's
-// internal stable unit pegged 1:1 to the real deposited asset, so a real
-// stablecoin deposit converts into BI2XUSD at credit time while the ledger row
-// still records the true on-chain asset for an honest audit trail. Pass the
-// same value for both to credit the deposited asset directly (no conversion).
+// balance in creditToken at 1:1. The listener passes the same token for both
+// values so USDC/USDT deposits remain in the deposited asset until an explicit
+// user-initiated swap.
 func (r *LedgerRepo) InsertDeposit(ctx context.Context, userID, walletAddress, token, creditToken, amountRaw, txHash string) error {
 	normalizedToken, _, err := normalizeAsset(token)
 	if err != nil {
@@ -1664,4 +1660,22 @@ func (r *LedgerRepo) PendingWithdrawalRequest(ctx context.Context, userID string
 		return nil, err
 	}
 	return &e, nil
+}
+
+// TransactionHistory returns only the authenticated user's external deposits and withdrawals.
+func (r *LedgerRepo) TransactionHistory(ctx context.Context, userID, kind string, limit, offset int) ([]models.LedgerEntry, error) {
+	rows, err := r.pool.Query(ctx, `SELECT id, user_id, wallet_address, kind, token, amount::text, tx_hash, status, created_at FROM ledger_entries WHERE user_id=$1 AND kind IN ($2,$3) AND ($4 = '' OR kind = $4) ORDER BY created_at DESC, id DESC LIMIT $5 OFFSET $6`, userID, models.LedgerKindDeposit, models.LedgerKindWithdrawalRequest, kind, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]models.LedgerEntry, 0)
+	for rows.Next() {
+		var e models.LedgerEntry
+		if err := rows.Scan(&e.ID, &e.UserID, &e.WalletAddress, &e.Kind, &e.Token, &e.Amount, &e.TxHash, &e.Status, &e.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }

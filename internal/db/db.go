@@ -578,10 +578,8 @@ ALTER TABLE user_balances ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NU
 ALTER TABLE user_balances ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
 -- BI2XUSD: the platform's internal stable quote currency, pegged 1:1 to USDT.
--- It has no on-chain contract; every market's quote leg trades in BI2XUSD. The
--- USDT/USDC columns above remain only as the deposit-intake ledger (a real
--- on-chain deposit lands there first via the chain listener), not as a
--- tradable balance any more.
+-- It has no on-chain contract; every market's quote leg trades in BI2XUSD.
+-- USDT and USDC remain separate wallet balances until explicitly swapped.
 ALTER TABLE user_balances ADD COLUMN IF NOT EXISTS "BI2XUSD" NUMERIC(38,0) NOT NULL DEFAULT 0;
 ALTER TABLE user_balances ADD COLUMN IF NOT EXISTS "BI2XUSD_locked" NUMERIC(38,0) NOT NULL DEFAULT 0;
 

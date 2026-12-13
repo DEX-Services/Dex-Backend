@@ -27,6 +27,7 @@ var (
 	ErrSipSwpInvalidFrequency   = errors.New("frequency must be DAILY, WEEKLY, MONTHLY, or YEARLY")
 	ErrSipSwpInvalidDayOfPeriod = errors.New("dayOfPeriod must be between 1 and 31 for MONTHLY/YEARLY frequency")
 	ErrSipSwpInvalidAmount      = errors.New("amountUsdRaw must be a positive integer")
+	ErrSipSwpPastStartDate      = errors.New("startDate cannot be in the past (UTC)")
 	ErrSipSwpInvalidDates       = errors.New("endDate must be after startDate")
 	// ErrSipSwpNotActive is returned by actions that only make sense
 	// against an active (Pause) or paused (Resume) plan.
@@ -94,6 +95,10 @@ func (r *SipSwpRepo) CreatePlan(ctx context.Context, userID, kind, name, asset, 
 	start, err := time.Parse("2006-01-02", strings.TrimSpace(startDate))
 	if err != nil {
 		return nil, fmt.Errorf("invalid startDate: %w", err)
+	}
+	today := time.Now().UTC().Format("2006-01-02")
+	if start.Format("2006-01-02") < today {
+		return nil, ErrSipSwpPastStartDate
 	}
 	var end *time.Time
 	if endDate != nil && strings.TrimSpace(*endDate) != "" {

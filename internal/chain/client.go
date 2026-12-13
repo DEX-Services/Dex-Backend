@@ -33,6 +33,17 @@ const dexVaultABIJSON = `[
 	],"outputs":[]}
 ]`
 
+// Some already-deployed Fuji vaults emit the original Deposit event without
+// the token field. Keep its signature so the listener can index deposits from
+// those deployments as well as the current token-indexed event above.
+const legacyDepositABIJSON = `[
+	{"type":"event","name":"Deposit","inputs":[
+		{"name":"user","type":"address","indexed":true},
+		{"name":"amount","type":"uint256","indexed":false},
+		{"name":"timestamp","type":"uint256","indexed":false}
+	]}
+]`
+
 const erc20ABIJSON = `[
 	{"type":"function","name":"transfer","stateMutability":"nonpayable","inputs":[
 		{"name":"to","type":"address"},
@@ -50,11 +61,12 @@ type Client struct {
 	// single-token (USDC) for now even as deposits become multi-token, so
 	// this is kept distinct from the deposit-side token map below rather
 	// than repurposed for both.
-	VaultAddress common.Address
-	TokenAddress common.Address
-	VaultABI     abi.ABI
-	TokenABI     abi.ABI
-	DepositTopic common.Hash
+	VaultAddress       common.Address
+	TokenAddress       common.Address
+	VaultABI           abi.ABI
+	TokenABI           abi.ABI
+	DepositTopic       common.Hash
+	LegacyDepositTopic common.Hash
 	// DepositTokenLabels maps each on-chain token address DexVault has been
 	// configured to accept (via its owner-only setSupportedToken call — see
 	// dex-contracts/contracts/DexVault.sol) to the real on-chain asset
@@ -86,6 +98,10 @@ func NewClient(ctx context.Context, rpcURL, vaultAddress, usdcAddress string, to
 	if err != nil {
 		return nil, err
 	}
+	legacyDepositABI, err := abi.JSON(strings.NewReader(legacyDepositABIJSON))
+	if err != nil {
+		return nil, err
+	}
 
 	depositLabels := map[common.Address]string{common.HexToAddress(usdcAddress): "USDC"}
 	for addr, label := range tokenLabels {
@@ -99,6 +115,7 @@ func NewClient(ctx context.Context, rpcURL, vaultAddress, usdcAddress string, to
 		VaultABI:           parsedVaultABI,
 		TokenABI:           parsedTokenABI,
 		DepositTopic:       parsedVaultABI.Events["Deposit"].ID,
+		LegacyDepositTopic: legacyDepositABI.Events["Deposit"].ID,
 		DepositTokenLabels: depositLabels,
 	}, nil
 }

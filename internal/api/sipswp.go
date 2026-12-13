@@ -48,7 +48,8 @@ func sipSwpErrorStatus(err error) int {
 		errors.Is(err, repo.ErrSipSwpInvalidFrequency),
 		errors.Is(err, repo.ErrSipSwpInvalidDayOfPeriod),
 		errors.Is(err, repo.ErrSipSwpInvalidAmount),
-		errors.Is(err, repo.ErrSipSwpInvalidDates):
+		errors.Is(err, repo.ErrSipSwpInvalidDates),
+		errors.Is(err, repo.ErrSipSwpPastStartDate):
 		return http.StatusBadRequest
 	default:
 		return http.StatusBadRequest
