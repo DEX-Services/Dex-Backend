@@ -59,10 +59,11 @@ const (
 	// refused) and a 5xx/429 response from upstream — both are treated as
 	// transient given the flakiness observed above, and GET is safe to
 	// re-issue.
-	bi2xAttempts      = 3
-	bi2xRetryDelay    = 700 * time.Millisecond
-	bi2xCacheTTL      = 20 * time.Second
-	bi2xCacheMaxEntry = 200
+	bi2xAttempts        = 3
+	bi2xRetryDelay      = 700 * time.Millisecond
+	bi2xCacheTTL        = 20 * time.Second
+	bi2xHistoryStaleTTL = 5 * time.Minute
+	bi2xCacheMaxEntry   = 200
 )
 
 // bi2xCache holds recent successful (2xx) upstream responses keyed by the
@@ -94,7 +95,7 @@ func (c *bi2xCache) get(key string) (bi2xCacheEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[key]
-	if !ok || time.Now().After(e.expiresAt) {
+	if !ok {
 		return bi2xCacheEntry{}, false
 	}
 	return e, true
@@ -154,7 +155,8 @@ func newBI2XChartProxy(upstreamBase string, log *slog.Logger) http.HandlerFunc {
 			upstreamURL += "?" + r.URL.RawQuery
 		}
 
-		if e, ok := cache.get(upstreamURL); ok {
+		cached, hasCached := cache.get(upstreamURL)
+		if e := cached; hasCached && time.Now().Before(e.expiresAt) {
 			if e.contentType != "" {
 				w.Header().Set("Content-Type", e.contentType)
 			}
@@ -168,6 +170,7 @@ func newBI2XChartProxy(upstreamBase string, log *slog.Logger) http.HandlerFunc {
 			contentType string
 			body        []byte
 			lastErr     error
+			retryAfter  string
 		)
 		for attempt := 0; attempt < bi2xAttempts; attempt++ {
 			if attempt > 0 {
@@ -196,6 +199,7 @@ func newBI2XChartProxy(upstreamBase string, log *slog.Logger) http.HandlerFunc {
 				continue
 			}
 			status = resp.StatusCode
+			retryAfter = resp.Header.Get("Retry-After")
 			contentType = resp.Header.Get("Content-Type")
 			body = b
 			lastErr = nil
@@ -204,11 +208,27 @@ func newBI2XChartProxy(upstreamBase string, log *slog.Logger) http.HandlerFunc {
 			// for (see package doc comment) — everything else (2xx, and any
 			// other 4xx, which is a genuine client-side/query problem, not
 			// transient) is final.
+			if status == http.StatusTooManyRequests && retryAfter != "" {
+				break
+			}
 			if status >= 500 || status == http.StatusTooManyRequests {
 				log.Warn("bi2x feed returned a retryable error", "path", remainder, "attempt", attempt+1, "status", status)
 				continue
 			}
 			break
+		}
+
+		if remainder == "/history" && hasCached && time.Now().Before(cached.expiresAt.Add(bi2xHistoryStaleTTL)) &&
+			(lastErr != nil || status >= 500 || status == http.StatusTooManyRequests) {
+			if cached.contentType != "" {
+				w.Header().Set("Content-Type", cached.contentType)
+			}
+			w.WriteHeader(cached.status)
+			_, _ = w.Write(cached.body)
+			return
+		}
+		if status == http.StatusTooManyRequests && retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
 		}
 
 		if lastErr != nil {

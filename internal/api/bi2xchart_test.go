@@ -221,3 +221,17 @@ func TestBI2XChartProxy_DoesNotCacheErrorResponse(t *testing.T) {
 		t.Fatalf("status = %d, want 503 passed through after exhausting retries", rec.Code)
 	}
 }
+
+func TestBI2XChartProxy_HonorsUpstreamRetryAfter(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer upstream.Close()
+
+	response := httptest.NewRecorder()
+	newBI2XChartProxy(upstream.URL, slog.Default())(response, httptest.NewRequest(http.MethodGet, "/bi2x-chart/history", nil))
+	if response.Code != http.StatusTooManyRequests || response.Header().Get("Retry-After") != "30" {
+		t.Fatalf("got status %d and Retry-After %q", response.Code, response.Header().Get("Retry-After"))
+	}
+}
