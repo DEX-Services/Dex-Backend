@@ -183,7 +183,9 @@ func (r *ReferralRepo) SettleFeeIdempotent(ctx context.Context, payerUserID, ass
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	fingerprint := fmt.Sprintf("fee:%s:%s:%s:%s:%s", payerUserID, asset, amountRaw, tradeRef, category)
-	found, err := checkIdempotency(ctx, tx, "/internal/balance/fee", idempotencyKey, fingerprint)
+	// Claim the key before any debit or routing, so a concurrent duplicate
+	// waits for this attempt and then replays instead of double-routing.
+	found, err := claimIdempotency(ctx, tx, "/internal/balance/fee", idempotencyKey, fingerprint)
 	if err != nil {
 		return err
 	}
@@ -199,9 +201,6 @@ func (r *ReferralRepo) SettleFeeIdempotent(ctx context.Context, payerUserID, ass
 		}
 	}
 	if err := r.settleFeeTx(ctx, tx, payerUserID, asset, amountRaw, tradeRef, category); err != nil {
-		return err
-	}
-	if err := recordIdempotency(ctx, tx, "/internal/balance/fee", idempotencyKey, fingerprint); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

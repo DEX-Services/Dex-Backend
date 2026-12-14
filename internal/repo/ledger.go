@@ -138,6 +138,36 @@ func checkIdempotency(ctx context.Context, tx pgx.Tx, endpoint, key, fingerprint
 	return false, err
 }
 
+// claimIdempotency atomically claims (endpoint, key) inside tx, before any
+// mutation. It returns found=true when the key was already recorded with the
+// same fingerprint (replay: the caller must skip the mutation), an error when
+// the recorded fingerprint differs (ErrIdempotencyKeyReused), and found=false
+// when this tx now owns the key and must apply the mutation. The insert uses
+// ON CONFLICT DO NOTHING: a concurrent tx holding the same key blocks until it
+// commits or rolls back, so duplicates cannot both claim it and the loser never
+// sees a raw unique-violation. Callers must not call recordIdempotency
+// afterwards, since the row is already written in this tx.
+func claimIdempotency(ctx context.Context, tx pgx.Tx, endpoint, key, fingerprint string) (found bool, err error) {
+	if key == "" {
+		return false, nil
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO internal_idempotency_keys (endpoint, key, request) VALUES ($1, $2, $3) ON CONFLICT (endpoint, key) DO NOTHING`, endpoint, key, fingerprint)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 1 {
+		return false, nil
+	}
+	found, err = checkIdempotency(ctx, tx, endpoint, key, fingerprint)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, fmt.Errorf("idempotency key %s/%s conflicted but no committed row was visible", endpoint, key)
+	}
+	return true, nil
+}
+
 func recordIdempotency(ctx context.Context, tx pgx.Tx, endpoint, key, fingerprint string) error {
 	if key == "" {
 		return nil
@@ -893,19 +923,18 @@ func (r *LedgerRepo) SettleSpotTradeIdempotent(ctx context.Context, buyerID, sel
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	fingerprint := fmt.Sprintf("spot:%s:%s:%s:%s:%s:%s:%s", buyerID, sellerID, base, quote, baseQtyRaw, buyerQuoteRaw, sellerQuoteRaw)
-	// Lock the balance rows before checking the key. A concurrent duplicate
-	// then blocks here until the first attempt commits, and its check sees
-	// the recorded key. Checking first would let both attempts pass the check
-	// and have the loser fail later on the key insert.
-	if err := r.lockBalances(ctx, tx, []string{buyerID, sellerID}); err != nil {
-		return err
-	}
-	found, err := checkIdempotency(ctx, tx, spotSettleEndpoint, idempotencyKey, fingerprint)
+	// Claim the key before locking or changing any balance. A concurrent
+	// duplicate blocks inside claimIdempotency until this attempt commits,
+	// then replays or conflicts. Balance locks are taken only by the owner.
+	found, err := claimIdempotency(ctx, tx, spotSettleEndpoint, idempotencyKey, fingerprint)
 	if err != nil {
 		return err
 	}
 	if found {
 		return tx.Commit(ctx)
+	}
+	if err := r.lockBalances(ctx, tx, []string{buyerID, sellerID}); err != nil {
+		return err
 	}
 	baseLocked := lockedColumns[baseName]
 	quoteLocked := lockedColumns[quoteName]
@@ -936,9 +965,6 @@ func (r *LedgerRepo) SettleSpotTradeIdempotent(ctx context.Context, buyerID, sel
 	}
 	if sellerTag.RowsAffected() != 1 {
 		return fmt.Errorf("insufficient locked %s for seller", baseName)
-	}
-	if err := recordIdempotency(ctx, tx, spotSettleEndpoint, idempotencyKey, fingerprint); err != nil {
-		return err
 	}
 	return tx.Commit(ctx)
 }
