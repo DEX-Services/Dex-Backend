@@ -1662,9 +1662,25 @@ func (r *LedgerRepo) PendingWithdrawalRequest(ctx context.Context, userID string
 	return &e, nil
 }
 
-// TransactionHistory returns only the authenticated user's external deposits and withdrawals.
+// TransactionHistory merges confirmed wallet movements and external ledger entries.
 func (r *LedgerRepo) TransactionHistory(ctx context.Context, userID, kind string, limit, offset int) ([]models.LedgerEntry, error) {
-	rows, err := r.pool.Query(ctx, `SELECT id, user_id, wallet_address, kind, token, amount::text, tx_hash, status, created_at FROM ledger_entries WHERE user_id=$1 AND kind IN ($2,$3) AND ($4 = '' OR kind = $4) ORDER BY created_at DESC, id DESC LIMIT $5 OFFSET $6`, userID, models.LedgerKindDeposit, models.LedgerKindWithdrawalRequest, kind, limit, offset)
+	rows, err := r.pool.Query(ctx, `WITH history AS (
+ SELECT id::text, user_id, wallet_address, kind, token, amount::text AS amount, tx_hash, status, created_at, NULL::text AS from_area, NULL::text AS to_area
+ FROM ledger_entries WHERE user_id=$1 AND kind IN ('deposit','withdrawal_request','reward')
+ UNION ALL
+ SELECT 'transfer:'||split_part(d.key,':',1), $1, '', 'transfer', split_part(d.request,':',4), split_part(d.request,':',5), NULL::text, 'confirmed', GREATEST(d.created_at,c.created_at), split_part(d.request,':',3), split_part(c.request,':',3)
+ FROM internal_idempotency_keys d JOIN internal_idempotency_keys c ON c.endpoint=d.endpoint AND c.key=replace(d.key,':transfer-debit',':transfer-credit')
+ WHERE d.endpoint='/internal/balance/credit' AND d.key LIKE '%:transfer-debit'
+ AND split_part(d.request,':',1)='debit' AND split_part(c.request,':',1)='credit'
+ AND split_part(d.request,':',2)=$1 AND split_part(c.request,':',2)=$1
+ AND split_part(d.request,':',4)=split_part(c.request,':',4) AND split_part(d.request,':',5)=split_part(c.request,':',5)
+ UNION ALL
+ SELECT 'p2p:'||id::text, user_id, '', 'transfer', asset, amount_raw::text, NULL::text, 'confirmed', created_at, CASE WHEN kind='main_to_p2p' THEN 'SPOT' ELSE 'P2P' END, CASE WHEN kind='main_to_p2p' THEN 'P2P' ELSE 'SPOT' END FROM p2p_wallet_entries WHERE user_id=$1 AND kind IN ('main_to_p2p','p2p_to_main')
+ UNION ALL
+ SELECT 'staking:'||id::text, user_id, '', 'transfer', 'BI2X', amount_raw::text, NULL::text, 'confirmed', created_at, CASE WHEN kind='main_to_staking' THEN 'SPOT' ELSE 'STAKING' END, CASE WHEN kind='main_to_staking' THEN 'STAKING' ELSE 'SPOT' END FROM staking_wallet_entries WHERE user_id=$1 AND kind IN ('main_to_staking','staking_to_main')
+ UNION ALL
+ SELECT 'prediction:'||id::text, user_id, '', 'transfer', 'BI2XUSD', amount_raw::text, NULL::text, 'confirmed', created_at, CASE WHEN kind='main_to_prediction' THEN 'SPOT' ELSE 'PREDICTION' END, CASE WHEN kind='main_to_prediction' THEN 'PREDICTION' ELSE 'SPOT' END FROM prediction_wallet_entries WHERE user_id=$1 AND kind IN ('main_to_prediction','prediction_to_main')
+) SELECT id,user_id,wallet_address,kind,token,amount,tx_hash,status,created_at,from_area,to_area FROM history WHERE ($2='' OR kind=$2) ORDER BY created_at DESC,id DESC LIMIT $3 OFFSET $4`, userID, kind, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -1672,7 +1688,7 @@ func (r *LedgerRepo) TransactionHistory(ctx context.Context, userID, kind string
 	out := make([]models.LedgerEntry, 0)
 	for rows.Next() {
 		var e models.LedgerEntry
-		if err := rows.Scan(&e.ID, &e.UserID, &e.WalletAddress, &e.Kind, &e.Token, &e.Amount, &e.TxHash, &e.Status, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.UserID, &e.WalletAddress, &e.Kind, &e.Token, &e.Amount, &e.TxHash, &e.Status, &e.CreatedAt, &e.FromArea, &e.ToArea); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

@@ -12,6 +12,8 @@ type LedgerEntry struct {
 	TxHash        *string   `json:"txHash,omitempty"`
 	Status        string    `json:"status"`
 	CreatedAt     time.Time `json:"createdAt"`
+	FromArea      *string   `json:"fromArea,omitempty"`
+	ToArea        *string   `json:"toArea,omitempty"`
 }
 
 const (

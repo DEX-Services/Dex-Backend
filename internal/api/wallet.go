@@ -1399,7 +1399,7 @@ func (s *WalletServer) TransactionHistory(w http.ResponseWriter, r *http.Request
 		offset = n
 	}
 	kind := r.URL.Query().Get("kind")
-	if kind != "" && kind != "deposit" && kind != "withdrawal_request" {
+	if kind != "" && kind != "deposit" && kind != "withdrawal_request" && kind != "transfer" && kind != "reward" {
 		writeError(w, http.StatusBadRequest, "invalid kind")
 		return
 	}
