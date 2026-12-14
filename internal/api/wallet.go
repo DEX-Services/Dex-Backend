@@ -1221,30 +1221,47 @@ func (s *WalletServer) InternalSettleSpot(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid spot settlement request")
 		return
 	}
-	if err := s.Ledger.SettleSpotTrade(r.Context(), req.BuyerID, req.SellerID, req.Base, req.Quote, req.BaseQuantity, req.BuyerQuoteDebit, req.SellerQuoteCredit); err != nil {
+	// The Idempotency-Key makes the balance transfer exactly-once: a replay
+	// with the same key and legs is a no-op, and reuse with different legs is
+	// rejected. Without a key the legacy non-idempotent path is used.
+	idemKey := r.Header.Get("Idempotency-Key")
+	if err := s.Ledger.SettleSpotTradeIdempotent(r.Context(), req.BuyerID, req.SellerID, req.Base, req.Quote, req.BaseQuantity, req.BuyerQuoteDebit, req.SellerQuoteCredit, idemKey); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	// Route each side's fee (referral/affiliate beneficiary share, remainder
-	// to the platform treasury) — a separate step from the balance transfer
-	// above since it's a revenue-accounting concern, not a settlement
-	// correctness one: if this fails, the trade itself has already settled
-	// correctly, so this is logged rather than surfaced as a settlement
-	// error (same best-effort spirit as the async credit calls elsewhere in
-	// this bridge). See REFERRAL-AFFILIATE-PLAN.md.
+	// Fee routing runs on every call, including replays, because the balance
+	// transfer and the fee route are separate transactions. Each fee route is
+	// idempotent under a key derived from the settlement key, so a retry after
+	// a fee failure completes only the missing parts. A fee failure is
+	// returned as 500 instead of "settled", so the engine retries rather than
+	// treating the trade as fully routed.
 	if s.Referrals != nil {
 		if req.BuyerFee != "" && req.BuyerFee != "0" {
-			if err := s.Referrals.SettleFee(r.Context(), req.BuyerID, req.Quote, req.BuyerFee, "", "spot"); err != nil {
+			if err := s.routeSpotFee(r, req.BuyerID, req.Quote, req.BuyerFee, idemKey, "buyer"); err != nil {
 				s.Log.Error("route buyer spot fee failed", "err", err, "userId", req.BuyerID)
+				writeError(w, http.StatusInternalServerError, "spot fee routing failed")
+				return
 			}
 		}
 		if req.SellerFee != "" && req.SellerFee != "0" {
-			if err := s.Referrals.SettleFee(r.Context(), req.SellerID, req.Quote, req.SellerFee, "", "spot"); err != nil {
+			if err := s.routeSpotFee(r, req.SellerID, req.Quote, req.SellerFee, idemKey, "seller"); err != nil {
 				s.Log.Error("route seller spot fee failed", "err", err, "userId", req.SellerID)
+				writeError(w, http.StatusInternalServerError, "spot fee routing failed")
+				return
 			}
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "settled"})
+}
+
+// routeSpotFee routes one side's spot fee. With a settlement key it uses the
+// idempotent fee path under a derived key; without one it falls back to the
+// plain path.
+func (s *WalletServer) routeSpotFee(r *http.Request, userID, quote, fee, settleKey, side string) error {
+	if settleKey == "" {
+		return s.Referrals.SettleFee(r.Context(), userID, quote, fee, "", "spot")
+	}
+	return s.Referrals.SettleFeeIdempotent(r.Context(), userID, quote, fee, "", "spot", settleKey+":fee:"+side)
 }
 
 // InternalCreditBalance: POST /internal/balance/credit {userId, asset, amount}

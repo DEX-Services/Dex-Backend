@@ -858,6 +858,15 @@ func (r *LedgerRepo) SettleLockedDebitMarketIdempotent(ctx context.Context, user
 // the matching engine; this method consumes those reservations and credits the
 // received assets atomically, so a timeout cannot leave a trade half-persisted.
 func (r *LedgerRepo) SettleSpotTrade(ctx context.Context, buyerID, sellerID, base, quote, baseQtyRaw, buyerQuoteRaw, sellerQuoteRaw string) error {
+	return r.SettleSpotTradeIdempotent(ctx, buyerID, sellerID, base, quote, baseQtyRaw, buyerQuoteRaw, sellerQuoteRaw, "")
+}
+
+// SettleSpotTradeIdempotent is SettleSpotTrade guarded by idempotencyKey. The
+// dedup row is checked and recorded in the same transaction as the balance
+// change, so a retry with the same key and identical legs is a no-op, and a
+// retry with the same key but different legs fails with ErrIdempotencyKeyReused.
+// An empty key behaves exactly like SettleSpotTrade.
+func (r *LedgerRepo) SettleSpotTradeIdempotent(ctx context.Context, buyerID, sellerID, base, quote, baseQtyRaw, buyerQuoteRaw, sellerQuoteRaw, idempotencyKey string) error {
 	if buyerID == sellerID {
 		return fmt.Errorf("spot trade buyer and seller must differ")
 	}
@@ -883,6 +892,14 @@ func (r *LedgerRepo) SettleSpotTrade(ctx context.Context, buyerID, sellerID, bas
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	fingerprint := fmt.Sprintf("spot:%s:%s:%s:%s:%s:%s:%s", buyerID, sellerID, base, quote, baseQtyRaw, buyerQuoteRaw, sellerQuoteRaw)
+	found, err := checkIdempotency(ctx, tx, spotSettleEndpoint, idempotencyKey, fingerprint)
+	if err != nil {
+		return err
+	}
+	if found {
+		return tx.Commit(ctx)
+	}
 	if err := r.lockBalances(ctx, tx, []string{buyerID, sellerID}); err != nil {
 		return err
 	}
@@ -916,8 +933,14 @@ func (r *LedgerRepo) SettleSpotTrade(ctx context.Context, buyerID, sellerID, bas
 	if sellerTag.RowsAffected() != 1 {
 		return fmt.Errorf("insufficient locked %s for seller", baseName)
 	}
+	if err := recordIdempotency(ctx, tx, spotSettleEndpoint, idempotencyKey, fingerprint); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
+
+// spotSettleEndpoint namespaces spot-settle keys in internal_idempotency_keys.
+const spotSettleEndpoint = "/internal/balance/spot-settle"
 
 func (r *LedgerRepo) CreditBalance(ctx context.Context, userID, asset, amountRaw string) error {
 	tx, err := r.pool.Begin(ctx)
