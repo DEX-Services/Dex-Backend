@@ -204,6 +204,36 @@ func TestReferralSettleFee_NoSourceGoesEntirelyToTreasury(t *testing.T) {
 	}
 }
 
+func TestFuturesFeeDebitsWalletOnce(t *testing.T) {
+	pool := testPool(t)
+	ctx := context.Background()
+	users, referrals, ledger := newTestUserRepo(pool)
+	trader, err := users.FindOrCreate(ctx, testWallet(), "test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupUser(t, pool, trader.ID)
+	if err := ledger.CreditBalanceMarketIdempotent(ctx, trader.ID, "FUTURES", "BI2XUSD", "500000000", "fee-test-fund:"+trader.ID); err != nil {
+		t.Fatal(err)
+	}
+	key := "fee-test:" + trader.ID
+	for i := 0; i < 2; i++ {
+		if err := referrals.SettleFeeIdempotent(ctx, trader.ID, "BI2XUSD", "3754848", "", "futures", key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var balance string
+	if err := pool.QueryRow(ctx, `SELECT "BI2XUSD"::text FROM user_balances WHERE user_id=$1 AND market_type='FUTURES'`, trader.ID).Scan(&balance); err != nil {
+		t.Fatal(err)
+	}
+	if balance != "496245152" {
+		t.Fatalf("balance=%s; want 496245152", balance)
+	}
+	if err := referrals.SettleFeeIdempotent(ctx, trader.ID, "BI2XUSD", "600000000", "", "futures", "fee-test-insufficient:"+trader.ID); err == nil {
+		t.Fatal("expected insufficient balance error")
+	}
+}
+
 func TestAffiliateLink_CreateAndSplit(t *testing.T) {
 	pool := testPool(t)
 	ctx := context.Background()

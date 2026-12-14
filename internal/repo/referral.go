@@ -190,6 +190,14 @@ func (r *ReferralRepo) SettleFeeIdempotent(ctx context.Context, payerUserID, ass
 	if found {
 		return tx.Commit(ctx)
 	}
+	// Futures fees are already deducted by the matching engine. Mirror that
+	// debit in the Futures wallet in the same transaction as fee distribution
+	// and its idempotency record. Prediction fees use their own wallet path.
+	if category == "futures" || category == "liquidation" {
+		if err := r.ledger.debitBalanceMarketTx(ctx, tx, payerUserID, "FUTURES", asset, amountRaw); err != nil {
+			return fmt.Errorf("debit futures fee: %w", err)
+		}
+	}
 	if err := r.settleFeeTx(ctx, tx, payerUserID, asset, amountRaw, tradeRef, category); err != nil {
 		return err
 	}
@@ -392,14 +400,14 @@ func (r *ReferralRepo) ReferralEarnings(ctx context.Context, userID string) (str
 // AffiliateLinkSummary is one admin-created link plus its lifetime stats,
 // for both the owner's own "my affiliate links" view and the admin listing.
 type AffiliateLinkSummary struct {
-	ID           string
-	Code         string
-	OwnerUserID  string
-	SharePct     string
-	Active       bool
-	JoinedCount  int
-	EarningsRaw  string
-	CreatedAt    string
+	ID          string
+	Code        string
+	OwnerUserID string
+	SharePct    string
+	Active      bool
+	JoinedCount int
+	EarningsRaw string
+	CreatedAt   string
 }
 
 // AffiliateLinksForOwner returns every link owned by userID.

@@ -935,10 +935,12 @@ func humanToRawUnits(human string) (string, error) {
 		return "", fmt.Errorf("invalid decimal token amount %q", human)
 	}
 	r.Mul(r, big.NewRat(1_000_000, 1))
-	if !r.IsInt() {
-		return "", fmt.Errorf("decimal token amount %q has more than six fractional digits", human)
+	if r.Sign() < 0 {
+		return "", fmt.Errorf("negative token amount %q", human)
 	}
-	return r.Num().String(), nil
+	// The engine can hold more precision than the wallet API's six-decimal
+	// units. Truncate the non-negative amount so available is never overstated.
+	return new(big.Int).Quo(r.Num(), r.Denom()).String(), nil
 }
 
 // InternalEngineBackfill: POST /internal/engine-backfill
