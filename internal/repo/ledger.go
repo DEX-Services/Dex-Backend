@@ -893,15 +893,19 @@ func (r *LedgerRepo) SettleSpotTradeIdempotent(ctx context.Context, buyerID, sel
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	fingerprint := fmt.Sprintf("spot:%s:%s:%s:%s:%s:%s:%s", buyerID, sellerID, base, quote, baseQtyRaw, buyerQuoteRaw, sellerQuoteRaw)
+	// Lock the balance rows before checking the key. A concurrent duplicate
+	// then blocks here until the first attempt commits, and its check sees
+	// the recorded key. Checking first would let both attempts pass the check
+	// and have the loser fail later on the key insert.
+	if err := r.lockBalances(ctx, tx, []string{buyerID, sellerID}); err != nil {
+		return err
+	}
 	found, err := checkIdempotency(ctx, tx, spotSettleEndpoint, idempotencyKey, fingerprint)
 	if err != nil {
 		return err
 	}
 	if found {
 		return tx.Commit(ctx)
-	}
-	if err := r.lockBalances(ctx, tx, []string{buyerID, sellerID}); err != nil {
-		return err
 	}
 	baseLocked := lockedColumns[baseName]
 	quoteLocked := lockedColumns[quoteName]
