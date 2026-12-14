@@ -1086,22 +1086,22 @@ func (r *LedgerRepo) SwapBalance(ctx context.Context, userID, sourceAsset, sourc
 // balance in creditToken at 1:1. The listener passes the same token for both
 // values so USDC/USDT deposits remain in the deposited asset until an explicit
 // user-initiated swap.
-func (r *LedgerRepo) InsertDeposit(ctx context.Context, userID, walletAddress, token, creditToken, amountRaw, txHash string) error {
+func (r *LedgerRepo) InsertDeposit(ctx context.Context, userID, walletAddress, token, creditToken, amountRaw, txHash string) (bool, error) {
 	normalizedToken, _, err := normalizeAsset(token)
 	if err != nil {
-		return err
+		return false, err
 	}
 	normalizedCreditToken, _, err := normalizeAsset(creditToken)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := validatePositiveAmount(amountRaw); err != nil {
-		return err
+		return false, err
 	}
 
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -1112,14 +1112,17 @@ func (r *LedgerRepo) InsertDeposit(ctx context.Context, userID, walletAddress, t
 		userID, strings.ToLower(walletAddress), models.LedgerKindDeposit, normalizedToken, amountRaw, txHash, models.LedgerStatusConfirmed,
 	)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if commandTag.RowsAffected() > 0 {
 		if err := r.creditBalanceTx(ctx, tx, userID, normalizedCreditToken, amountRaw); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return commandTag.RowsAffected() > 0, nil
 }
 
 // InsertWithdrawalRequest records a withdrawal request and reserves the amount by

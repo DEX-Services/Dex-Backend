@@ -14,12 +14,19 @@ func TestDepositAndWithdrawalLifecycle(t *testing.T) {
 	user := newTestUser(t, pool)
 	ctx := context.Background()
 	hash := fmt.Sprintf("test-deposit-%d", time.Now().UnixNano())
+	replay := false
 	deposit := func(token, amount, tx string) error {
-		return ledger.InsertDeposit(ctx, user, "0xabc", token, token, amount, tx)
+		inserted, err := ledger.InsertDeposit(ctx, user, "0xabc", token, token, amount, tx)
+		wantInserted := tx != hash || !replay
+		if err == nil && inserted != wantInserted {
+			t.Fatalf("deposit %s returned inserted=%t", tx, inserted)
+		}
+		return err
 	}
 	if err := deposit("USDC", "100000000", hash); err != nil {
 		t.Fatal(err)
 	}
+	replay = true
 	if err := deposit("USDC", "100000000", hash); err != nil {
 		t.Fatal(err)
 	}

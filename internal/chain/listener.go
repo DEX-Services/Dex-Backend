@@ -80,8 +80,7 @@ func (l *Listener) poll(ctx context.Context) error {
 
 		for _, vLog := range logs {
 			if err := l.handleDeposit(ctx, vLog); err != nil {
-				l.Log.Error("failed to process deposit log", "err", err, "tx", vLog.TxHash.Hex())
-				continue
+				return fmt.Errorf("process deposit %s in blocks %d–%d: %w", vLog.TxHash.Hex(), from, to, err)
 			}
 		}
 
@@ -105,13 +104,7 @@ func (l *Listener) handleDeposit(ctx context.Context, vLog types.Log) error {
 	}
 	tokenLabel, known := l.Client.DepositTokenLabels[tokenAddr]
 	if !known {
-		// A Deposit event for a token this backend doesn't have a label
-		// for — e.g. newly setSupportedToken'd on-chain before this
-		// service's config caught up. Record it honestly with the raw
-		// address rather than guessing, and skip the engine credit: we
-		// don't know this is actually pegged 1:1 to BI2XUSD.
-		l.Log.Error("deposit event for unrecognized token", "token", tokenAddr.Hex(), "tx", vLog.TxHash.Hex())
-		tokenLabel = tokenAddr.Hex()
+		return fmt.Errorf("deposit token %s is not configured", tokenAddr.Hex())
 	}
 
 	var event struct {
@@ -130,19 +123,6 @@ func (l *Listener) handleDeposit(ctx context.Context, vLog types.Log) error {
 		return err
 	}
 
-	// Preserve the on-chain asset; conversion to BI2XUSD happens only through
-	// an explicit user-initiated swap.
-	if err := l.Ledger.InsertDeposit(ctx, user.ID, userAddr.Hex(), tokenLabel, tokenLabel, event.Amount.String(), vLog.TxHash.Hex()); err != nil {
-		return err
-	}
-
-	if !known {
-		// Audited but not credited — see the comment above on why an
-		// unrecognized token's deposit can't safely be assumed 1:1 with
-		// BI2XUSD.
-		return nil
-	}
-
 	// event.Amount is the raw on-chain amount (6-decimal scale, same as this
 	// platform's Postgres raw-unit convention — see InsertDeposit above,
 	// which correctly stores it as-is). EngineClient.Credit expects a
@@ -154,6 +134,12 @@ func (l *Listener) handleDeposit(ctx context.Context, vLog types.Log) error {
 	humanAmount, err := engineclient.RawToHumanUnits(event.Amount.String())
 	if err != nil {
 		return fmt.Errorf("convert deposit amount for engine credit: %w", err)
+	}
+	// Only the transaction that inserted and credited the deposit may dispatch
+	// an engine credit. Replaying the block range must not dispatch it again.
+	inserted, err := l.Ledger.InsertDeposit(ctx, user.ID, userAddr.Hex(), tokenLabel, tokenLabel, event.Amount.String(), vLog.TxHash.Hex())
+	if err != nil || !inserted {
+		return err
 	}
 	l.EngineClient.CreditAsync("credit", user.ID, tokenLabel, humanAmount)
 	return nil
