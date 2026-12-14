@@ -1403,7 +1403,7 @@ func (s *WalletServer) TransactionHistory(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid kind")
 		return
 	}
-	entries, err := s.Ledger.TransactionHistory(r.Context(), claims.UserID, kind, 51, offset)
+	entries, err := s.Ledger.TransactionHistory(r.Context(), claims.UserID, kind, 51, offset, r.URL.Query().Get("include") == "all")
 	if err != nil {
 		s.Log.Error("transaction history lookup failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "could not load transaction history")

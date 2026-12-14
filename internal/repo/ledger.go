@@ -1663,7 +1663,7 @@ func (r *LedgerRepo) PendingWithdrawalRequest(ctx context.Context, userID string
 }
 
 // TransactionHistory merges confirmed wallet movements and external ledger entries.
-func (r *LedgerRepo) TransactionHistory(ctx context.Context, userID, kind string, limit, offset int) ([]models.LedgerEntry, error) {
+func (r *LedgerRepo) TransactionHistory(ctx context.Context, userID, kind string, limit, offset int, includeAll bool) ([]models.LedgerEntry, error) {
 	rows, err := r.pool.Query(ctx, `WITH history AS (
  SELECT id::text, user_id, wallet_address, kind, token, amount::text AS amount, tx_hash, status, created_at, NULL::text AS from_area, NULL::text AS to_area
  FROM ledger_entries WHERE user_id=$1 AND kind IN ('deposit','withdrawal_request','reward')
@@ -1680,7 +1680,7 @@ func (r *LedgerRepo) TransactionHistory(ctx context.Context, userID, kind string
  SELECT 'staking:'||id::text, user_id, '', 'transfer', 'BI2X', amount_raw::text, NULL::text, 'confirmed', created_at, CASE WHEN kind='main_to_staking' THEN 'SPOT' ELSE 'STAKING' END, CASE WHEN kind='main_to_staking' THEN 'STAKING' ELSE 'SPOT' END FROM staking_wallet_entries WHERE user_id=$1 AND kind IN ('main_to_staking','staking_to_main')
  UNION ALL
  SELECT 'prediction:'||id::text, user_id, '', 'transfer', 'BI2XUSD', amount_raw::text, NULL::text, 'confirmed', created_at, CASE WHEN kind='main_to_prediction' THEN 'SPOT' ELSE 'PREDICTION' END, CASE WHEN kind='main_to_prediction' THEN 'PREDICTION' ELSE 'SPOT' END FROM prediction_wallet_entries WHERE user_id=$1 AND kind IN ('main_to_prediction','prediction_to_main')
-) SELECT id,user_id,wallet_address,kind,token,amount,tx_hash,status,created_at,from_area,to_area FROM history WHERE ($2='' OR kind=$2) ORDER BY created_at DESC,id DESC LIMIT $3 OFFSET $4`, userID, kind, limit, offset)
+) SELECT id,user_id,wallet_address,kind,token,amount,tx_hash,status,created_at,from_area,to_area FROM history WHERE ($5::boolean OR kind IN ('deposit','withdrawal_request')) AND ($2='' OR kind=$2) ORDER BY created_at DESC,id DESC LIMIT $3 OFFSET $4`, userID, kind, limit, offset, includeAll)
 	if err != nil {
 		return nil, err
 	}
