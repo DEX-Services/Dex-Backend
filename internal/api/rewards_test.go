@@ -1,10 +1,47 @@
 package api
 
 import (
+	"context"
+	"github.com/jackc/pgx/v5"
 	"github.com/shopspring/decimal"
+	"os"
 	"testing"
 	"time"
 )
+
+// REWARDS_TEST_DSN must identify a disposable database.
+func TestRewardFillVolumeWithMissingMarketMakerOrder(t *testing.T) {
+	dsn := os.Getenv("REWARDS_TEST_DSN")
+	if dsn == "" {
+		t.Skip("REWARDS_TEST_DSN not set")
+	}
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	_, err = conn.Exec(ctx, `CREATE TEMP TABLE orders(id text, account_id text);
+CREATE TEMP TABLE trades(id text, maker_order_id text, taker_order_id text, market text, price numeric, quantity numeric, executed_at timestamptz);
+INSERT INTO orders VALUES ('user-order','user'),('self-order','user'),('other-order','other');
+INSERT INTO trades VALUES
+ ('mm-fill','missing-mm-order','user-order','FUTURES',10,3,now()-interval '3 minutes'),
+ ('self-fill','self-order','user-order','FUTURES',10,100,now()-interval '2 minutes'),
+ ('other-fill','other-order','user-order','FUTURES',10,2,now()-interval '1 minute'),
+ ('spot-fill','other-order','user-order','SPOT',10,100,now()-interval '1 minute');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var volume decimal.Decimal
+	var reached *time.Time
+	err = conn.QueryRow(ctx, fillSQL, "user", time.Now().Add(-time.Hour), time.Now().Add(time.Hour), decimal.NewFromInt(50)).Scan(&volume, &reached)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !volume.Equal(decimal.NewFromInt(50)) || reached == nil {
+		t.Fatalf("volume=%s reached=%v, want 50 and completion", volume, reached)
+	}
+}
 
 func TestRewardTerms(t *testing.T) {
 	n := decimal.NewFromInt

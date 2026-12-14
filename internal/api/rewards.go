@@ -131,8 +131,8 @@ func (p *participation) status(now time.Time) {
 const fillSQL = `WITH running AS (
  SELECT t.executed_at,sum(t.price*t.quantity) OVER (ORDER BY t.executed_at,t.id) total
  FROM orders o JOIN trades t ON o.id=t.maker_order_id OR o.id=t.taker_order_id
- JOIN orders other ON other.id=CASE WHEN o.id=t.maker_order_id THEN t.taker_order_id ELSE t.maker_order_id END
- WHERE o.account_id=$1 AND other.account_id<>$1 AND t.market='FUTURES'
+ LEFT JOIN orders other ON other.id=CASE WHEN o.id=t.maker_order_id THEN t.taker_order_id ELSE t.maker_order_id END
+ WHERE o.account_id=$1 AND (other.id IS NULL OR other.account_id<>$1) AND t.market='FUTURES'
  AND t.executed_at >= $2 AND t.executed_at < $3 AND t.executed_at <= clock_timestamp()
 )
 SELECT coalesce(max(total),0),min(executed_at) FILTER(WHERE total >= $4::numeric) FROM running`
