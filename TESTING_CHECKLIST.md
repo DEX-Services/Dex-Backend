@@ -31,3 +31,4 @@ Updated: 14 December 2026. ✅ means the specifically stated check passed; it do
 ## Batch log
 
 - Wallet numeric conversion: boundary cases cover zero, one raw unit, truncation, large values and malformed or negative values. Database-backed transfer and deposit flows still require item 8.
+- Wallet transfer API: isolated engine-stub tests cover method and session validation, malformed requests, invalid and identical wallet areas, authenticated account isolation, market normalization, success forwarding and insufficient-balance rejection without retries. Item 11 remains incomplete: real ledger state, duplicate requests, concurrency and network failures need further tests.
