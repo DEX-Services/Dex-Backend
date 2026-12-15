@@ -28,6 +28,12 @@ type TradeOrder struct {
 	OptionType  string `json:"optionType,omitempty"`
 	Strike      string `json:"strike,omitempty"`
 	Expiry      string `json:"expiry,omitempty"`
+	// ClientOrderID is the caller-generated stable ID the engine uses to
+	// dedupe retries. Empty means a legacy, unprotected submission.
+	ClientOrderID string `json:"clientOrderId,omitempty"`
+	// Budget is the maximum BI2XUSD to spend, including the opening fee.
+	// Futures market orders only; the engine validates it.
+	Budget string `json:"budget,omitempty"`
 }
 
 type OrderResponse struct {
@@ -224,6 +230,8 @@ func (c *Client) SubmitOrder(ctx context.Context, order TradeOrder) (OrderRespon
 	setOptional(q, "optionType", order.OptionType)
 	setOptional(q, "strike", order.Strike)
 	setOptional(q, "expiry", order.Expiry)
+	setOptional(q, "clientOrderId", order.ClientOrderID)
+	setOptional(q, "budget", order.Budget)
 
 	var out OrderResponse
 	err := c.tradeCall(ctx, http.MethodPost, "/order", q, &out)

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -145,5 +146,64 @@ func TestCancel_UsesSessionAccount(t *testing.T) {
 	}
 	if gotAccount != "user-A" {
 		t.Fatalf("engine saw account=%q, want user-A", gotAccount)
+	}
+}
+
+// A stable clientOrderId and a futures budget are forwarded to the engine
+// unchanged. A legacy request without an ID forwards no ID, so the engine
+// treats it as unprotected rather than inventing a key.
+func TestOrder_ForwardsClientOrderIDAndBudget(t *testing.T) {
+	var got url.Values
+	ts, jwt := newTestTradeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		got = r.URL.Query()
+		_, _ = w.Write([]byte(`{"orderId":"o1","status":"FILLED","filled":"0.001980","trades":1}`))
+	})
+	body := `{"symbol":"BTC-BI2XUSD","market":"FUTURES","side":"BUY","type":"MARKET","qty":"","budget":"10","leverage":10,"clientOrderId":"cid-A_1"}`
+	w := httptest.NewRecorder()
+	ts.Order(w, sessionRequest(t, jwt, "user-A", http.MethodPost, "/trade/order", body))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if got.Get("clientOrderId") != "cid-A_1" || got.Get("budget") != "10" {
+		t.Fatalf("engine query clientOrderId=%q budget=%q, want cid-A_1 and 10", got.Get("clientOrderId"), got.Get("budget"))
+	}
+
+	got = nil
+	legacy := `{"symbol":"BTC-USDT","market":"SPOT","side":"BUY","type":"LIMIT","qty":"1","price":"100"}`
+	w = httptest.NewRecorder()
+	ts.Order(w, sessionRequest(t, jwt, "user-A", http.MethodPost, "/trade/order", legacy))
+	if w.Code != http.StatusOK {
+		t.Fatalf("legacy status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if _, present := got["clientOrderId"]; present {
+		t.Fatalf("legacy order must not invent a clientOrderId, got %q", got.Get("clientOrderId"))
+	}
+}
+
+// A malformed clientOrderId is rejected before any engine call, so it cannot
+// reach the reservation table.
+func TestOrder_RejectsMalformedClientOrderID(t *testing.T) {
+	for _, id := range []string{"has space", "semi;colon", strings.Repeat("a", 65), "é"} {
+		called := false
+		ts, jwt := newTestTradeServer(t, func(w http.ResponseWriter, r *http.Request) { called = true })
+		body := `{"symbol":"BTC-USDT","market":"SPOT","side":"BUY","type":"LIMIT","qty":"1","price":"100","clientOrderId":"` + id + `"}`
+		w := httptest.NewRecorder()
+		ts.Order(w, sessionRequest(t, jwt, "user-A", http.MethodPost, "/trade/order", body))
+		if w.Code != http.StatusBadRequest || called {
+			t.Fatalf("id %q: status=%d engineCalled=%v, want 400 and no engine call", id, w.Code, called)
+		}
+	}
+}
+
+// Budget orders are not supported on attached orders, so the request is
+// refused before any leg reaches the engine.
+func TestAttachedOrder_RejectsBudget(t *testing.T) {
+	called := false
+	ts, jwt := newTestTradeServer(t, func(w http.ResponseWriter, r *http.Request) { called = true })
+	body := `{"parent":{"symbol":"BTC-BI2XUSD","market":"FUTURES","side":"BUY","type":"MARKET","qty":"","budget":"10","leverage":10,"clientOrderId":"cid-att-1"},"takeProfit":{"symbol":"BTC-BI2XUSD","market":"FUTURES","side":"SELL","type":"LIMIT","qty":"1","price":"60000"}}`
+	w := httptest.NewRecorder()
+	ts.AttachedOrder(w, sessionRequest(t, jwt, "user-A", http.MethodPost, "/trade/attached-order", body))
+	if w.Code != http.StatusBadRequest || called {
+		t.Fatalf("status=%d engineCalled=%v, want 400 and no engine call", w.Code, called)
 	}
 }

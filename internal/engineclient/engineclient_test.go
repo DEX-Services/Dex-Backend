@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 )
@@ -222,5 +223,29 @@ func TestAsync_RunsFnWithoutBlockingCaller(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Async did not execute fn within timeout")
+	}
+}
+
+// SubmitOrder forwards clientOrderId and budget as query parameters, and
+// omits clientOrderId entirely for a legacy order.
+func TestClient_SubmitOrder_ForwardsClientOrderIDAndBudget(t *testing.T) {
+	var got url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.URL.Query()
+		_, _ = w.Write([]byte(`{"orderId":"o1","status":"FILLED","filled":"0","trades":0}`))
+	}))
+	defer srv.Close()
+	c := NewForTest(srv.URL, "s", srv.Client())
+	if _, err := c.SubmitOrder(context.Background(), TradeOrder{AccountID: "a", Symbol: "BTC-BI2XUSD", Market: "FUTURES", Side: "BUY", Type: "MARKET", Qty: "0", Budget: "10", ClientOrderID: "cid-1"}); err != nil {
+		t.Fatalf("SubmitOrder: %v", err)
+	}
+	if got.Get("clientOrderId") != "cid-1" || got.Get("budget") != "10" {
+		t.Fatalf("query clientOrderId=%q budget=%q", got.Get("clientOrderId"), got.Get("budget"))
+	}
+	if _, err := c.SubmitOrder(context.Background(), TradeOrder{AccountID: "a", Symbol: "BTC-USDT", Market: "SPOT", Side: "BUY", Type: "LIMIT", Qty: "1", Price: "1"}); err != nil {
+		t.Fatalf("legacy SubmitOrder: %v", err)
+	}
+	if _, present := got["clientOrderId"]; present {
+		t.Fatal("legacy order must not send clientOrderId")
 	}
 }
