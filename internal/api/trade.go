@@ -270,7 +270,7 @@ func (s *TradeServer) Order(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusTooManyRequests, "too many concurrent orders for this account; retry shortly")
 			return
 		}
-		s.tradeError(w, err)
+		s.tradeErrorFor(w, err, req.ClientOrderID != "")
 		return
 	}
 	writeJSON(w, http.StatusOK, response)
@@ -650,7 +650,7 @@ func (s *TradeServer) AttachedOrder(w http.ResponseWriter, r *http.Request) {
 	}
 	response, err := s.Engine.SubmitAttachedOrder(r.Context(), engineclient.AttachedOrder{Parent: *parent, TakeProfit: toOrder(req.TakeProfit), StopLoss: toOrder(req.StopLoss)})
 	if err != nil {
-		s.tradeError(w, err)
+		s.tradeErrorFor(w, err, parent.ClientOrderID != "")
 		return
 	}
 	writeJSON(w, http.StatusOK, response)
@@ -676,7 +676,7 @@ func (s *TradeServer) Cancel(w http.ResponseWriter, r *http.Request) {
 	}
 	response, err := s.Engine.CancelOrder(r.Context(), accountID, req.Symbol, strings.ToUpper(req.Market), req.OrderID)
 	if err != nil {
-		s.tradeError(w, err)
+		s.cancelError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, response)
@@ -830,15 +830,56 @@ func (s *TradeServer) Balance(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *TradeServer) tradeError(w http.ResponseWriter, err error) {
+	s.tradeErrorFor(w, err, false)
+}
+
+// Stable codes the frontend branches on. The engine supplies
+// client_order_pending and client_order_conflict; order_not_open is produced
+// by the gateway when cancelling an order that is not resting.
+const (
+	codeClientOrderPending = "client_order_pending"
+	codeOrderNotOpen       = "order_not_open"
+)
+
+// tradeErrorFor maps an engine failure to the response. protected is set for
+// requests carrying a clientOrderId: a transport failure or a missing engine
+// answer there is an unknown outcome, so it is reported as pending and the
+// caller keeps the ID for a retry instead of treating it as a rejection.
+func (s *TradeServer) tradeErrorFor(w http.ResponseWriter, err error, protected bool) {
 	var engineErr *engineclient.Error
 	if errors.As(err, &engineErr) {
 		status := engineErr.Status
 		if status < 400 || status > 599 {
 			status = http.StatusBadGateway
 		}
+		var body struct {
+			Error string `json:"error"`
+			Code  string `json:"code"`
+		}
+		if json.Unmarshal([]byte(engineErr.Message), &body) == nil && body.Code != "" {
+			writeErrorCode(w, status, body.Code, body.Error)
+			return
+		}
 		writeError(w, status, strings.TrimSpace(engineErr.Message))
 		return
 	}
 	s.Log.Error("matching engine gateway failed", "error", err)
+	if protected {
+		writeErrorCode(w, http.StatusBadGateway, codeClientOrderPending,
+			"order outcome unknown; retry with the same clientOrderId")
+		return
+	}
 	writeError(w, http.StatusBadGateway, "trading service unavailable")
+}
+
+// cancelError maps an engine cancel failure. A 404 means the order is not
+// resting (filled, already cancelled or unknown), which is terminal for the
+// caller and must not be retried as a cancel.
+func (s *TradeServer) cancelError(w http.ResponseWriter, err error) {
+	var engineErr *engineclient.Error
+	if errors.As(err, &engineErr) && engineErr.Status == http.StatusNotFound {
+		writeErrorCode(w, http.StatusNotFound, codeOrderNotOpen, "order is not open; it may already be filled or cancelled")
+		return
+	}
+	s.tradeError(w, err)
 }

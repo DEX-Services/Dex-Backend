@@ -47,6 +47,12 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+// writeErrorCode writes an error with a stable machine-readable code that
+// clients branch on (for example client_order_pending or order_not_open).
+func writeErrorCode(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg, "code": code})
+}
+
 // NonceRequest / handler: GET /auth/nonce?address=0x...
 func (s *Server) Nonce(w http.ResponseWriter, r *http.Request) {
 	address := r.URL.Query().Get("address")
