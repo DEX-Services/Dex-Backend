@@ -28,12 +28,25 @@ HAVING count(*) > 1;
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_order_fingerprint TEXT;
 
 -- ---------------------------------------------------------------------------
+-- Step 1b: guard against a previously failed CONCURRENTLY build. IF NOT EXISTS
+-- silently skips an INVALID index with the same name, so a retry would report
+-- success without a usable index. This query must return 0 rows, otherwise run
+--   DROP INDEX CONCURRENTLY orders_account_client_order_id_uq;
+-- (after the duplicate pre-check in Step 0 is clean) and then continue.
+SELECT c.relname AS invalid_index
+FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+WHERE c.relname = 'orders_account_client_order_id_uq' AND NOT i.indisvalid;
+
+-- ---------------------------------------------------------------------------
 -- Step 2: partial unique index. CONCURRENTLY avoids blocking writes but cannot
 -- run inside a transaction, so it must be run as its own statement and not
 -- from db.New's DDL batch. Partial predicate means empty-ID rows never conflict.
-CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS orders_account_client_order_id_uq
+CREATE UNIQUE INDEX CONCURRENTLY orders_account_client_order_id_uq
     ON orders (account_id, client_order_id)
     WHERE client_order_id IS NOT NULL AND client_order_id <> '';
+-- No IF NOT EXISTS on purpose: a retry must fail loudly if the index already
+-- exists (valid or INVALID) instead of silently succeeding. Before re-running
+-- this step, check the Step 1b guard and the validity query below.
 
 -- Effects on running services:
 --   * Existing inserts with '' are unaffected (outside the partial predicate).
