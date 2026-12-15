@@ -293,6 +293,7 @@ func main() {
 	mux.HandleFunc("/internal/balance/sync", walletSrv.InternalSyncBalance)
 	mux.HandleFunc("/internal/balance/settle", walletSrv.InternalSettleBalance)
 	mux.HandleFunc("/internal/balance/spot-settle", walletSrv.InternalSettleSpot)
+	mux.HandleFunc("/internal/settlement/fill", walletSrv.InternalSettleFill)
 	mux.HandleFunc("/internal/balance/credit", walletSrv.InternalCreditBalance)
 	mux.HandleFunc("/internal/treasury/credit", walletSrv.InternalCreditTreasury)
 	mux.HandleFunc("/internal/balance/fee", walletSrv.InternalSettleFee)

@@ -1254,6 +1254,41 @@ func (s *WalletServer) InternalSettleSpot(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]string{"status": "settled"})
 }
 
+// internalFillSettleBody is the body of POST /internal/settlement/fill.
+type internalFillSettleBody struct {
+	Legs []repo.FillLeg `json:"legs"`
+	Fees []repo.FillFee `json:"fees"`
+}
+
+// InternalSettleFill: POST /internal/settlement/fill with an Idempotency-Key
+// header. Applies every leg and fee of one fill in one transaction with its
+// idempotency record. Requires the key: without it the fill could be applied
+// twice on retry.
+func (s *WalletServer) InternalSettleFill(w http.ResponseWriter, r *http.Request) {
+	if !s.checkEngineSecret(w, r) {
+		return
+	}
+	if s.Referrals == nil {
+		writeError(w, http.StatusServiceUnavailable, "fill settlement unavailable")
+		return
+	}
+	key := r.Header.Get("Idempotency-Key")
+	if key == "" {
+		writeError(w, http.StatusBadRequest, "Idempotency-Key header required")
+		return
+	}
+	var req internalFillSettleBody
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Legs) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid fill settlement request")
+		return
+	}
+	if err := s.Referrals.SettleFillIdempotent(r.Context(), key, req.Legs, req.Fees); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "settled"})
+}
+
 // routeSpotFee routes one side's spot fee. With a settlement key it uses the
 // idempotent fee path under a derived key; without one it falls back to the
 // plain path.
