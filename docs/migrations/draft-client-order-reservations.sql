@@ -3,10 +3,15 @@
 -- (matching-engine/internal/clientorder/postgres.go, Schema) to enforce
 -- (account_id, client_order_id) uniqueness before matching.
 --
--- Safe to run once on an empty namespace: the table is new, so no existing
--- table is altered. IF NOT EXISTS makes a retry after a partial failure safe.
--- The engine's EnsureSchema runs the same statements at startup, so this
--- migration must be applied before, or identically to, that startup path.
+-- Fresh install: CREATE TABLE creates response_body directly.
+-- Upgrade: a table created by the earlier draft (without response_body) is
+-- kept by CREATE TABLE IF NOT EXISTS, which does not add columns. The
+-- ALTER TABLE ... ADD COLUMN IF NOT EXISTS below adds it. Both paths end
+-- with the same column set, which the engine's VerifySchema checks.
+--
+-- The engine does not run this at startup. It only verifies the schema
+-- read-only (clientorder.VerifySchema). Apply this file explicitly, after
+-- review, before enabling protected client-order IDs.
 --
 -- Rollback: DROP TABLE client_order_reservations; (only after no engine
 -- instance requires client-ID protection; dropping loses all reservations).
@@ -22,10 +27,15 @@ CREATE TABLE IF NOT EXISTS client_order_reservations (
     http_status     INTEGER,
     error_text      TEXT,
     order_json      TEXT,
+    response_body  TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (account_id, client_order_id)
 );
+
+-- Upgrade path for the earlier draft (table exists without response_body).
+ALTER TABLE client_order_reservations
+    ADD COLUMN IF NOT EXISTS response_body TEXT;
 
 CREATE INDEX IF NOT EXISTS client_order_reservations_pending
     ON client_order_reservations (created_at) WHERE state = 'pending';
