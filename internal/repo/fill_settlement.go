@@ -1,0 +1,188 @@
+package repo
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// fillSettleEndpoint namespaces fill-settlement keys in internal_idempotency_keys.
+const fillSettleEndpoint = "/internal/settlement/fill"
+
+// FillLeg is one balance effect of a matched fill. Op is one of:
+//   - "settle_locked": consume Amount from the user's locked and total balance
+//     (the matching engine already reserved it)
+//   - "credit": add Amount to the user's available balance
+//   - "debit": subtract Amount from the user's available balance
+type FillLeg struct {
+	UserID string `json:"userId"`
+	Market string `json:"market"`
+	Asset  string `json:"asset"`
+	Op     string `json:"op"`
+	Amount string `json:"amount"`
+}
+
+// FillFee is a fee that must be routed to referrers or the treasury as part of
+// the same fill. Category follows SettleFeeIdempotent ("futures", "spot", ...).
+// For category "futures" the payer's FUTURES balance is also debited, matching
+// SettleFeeIdempotent.
+type FillFee struct {
+	PayerUserID string `json:"payerUserId"`
+	Asset       string `json:"asset"`
+	Amount      string `json:"amount"`
+	Category    string `json:"category"`
+	TradeRef    string `json:"tradeRef"`
+}
+
+// SettleFillIdempotent applies every leg and every fee of one fill in a single
+// database transaction, together with the idempotency record for key. Either
+// all effects and the record commit, or none do. A retry with the same key and
+// identical payload is a no-op. The same key with a different payload fails
+// with an error and changes nothing.
+//
+// Rows are locked in a deterministic (user, market) order so concurrent fills
+// that share accounts cannot deadlock on each other.
+func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, legs []FillLeg, fees []FillFee) error {
+	if key == "" {
+		return errors.New("fill settlement requires an idempotency key")
+	}
+	if len(legs) == 0 && len(fees) == 0 {
+		return errors.New("fill settlement has no effects")
+	}
+	// Validate and normalize every amount and market before touching the database.
+	type lockKey struct{ user, market string }
+	locks := map[lockKey]struct{}{}
+	for i := range legs {
+		l := &legs[i]
+		if l.UserID == "" {
+			return fmt.Errorf("leg %d: missing userId", i)
+		}
+		if l.Op != "settle_locked" && l.Op != "credit" && l.Op != "debit" {
+			return fmt.Errorf("leg %d: unknown op %q", i, l.Op)
+		}
+		if err := validatePositiveAmount(l.Amount); err != nil {
+			return fmt.Errorf("leg %d: %w", i, err)
+		}
+		m, err := normalizeMarket(l.Market)
+		if err != nil {
+			return fmt.Errorf("leg %d: %w", i, err)
+		}
+		l.Market = m
+		locks[lockKey{l.UserID, m}] = struct{}{}
+	}
+	for i, f := range fees {
+		if f.PayerUserID == "" {
+			return fmt.Errorf("fee %d: missing payer", i)
+		}
+		if err := validatePositiveAmount(f.Amount); err != nil {
+			return fmt.Errorf("fee %d: %w", i, err)
+		}
+		if f.Category == "futures" || f.Category == "liquidation" {
+			locks[lockKey{f.PayerUserID, "FUTURES"}] = struct{}{}
+		}
+	}
+
+	// Fingerprint after normalization so retries with equivalent input match.
+	fingerprint, err := fillFingerprint(legs, fees)
+	if err != nil {
+		return err
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	found, err := claimIdempotency(ctx, tx, fillSettleEndpoint, key, fingerprint)
+	if err != nil {
+		return err
+	}
+	if found {
+		return tx.Commit(ctx)
+	}
+
+	ordered := make([]lockKey, 0, len(locks))
+	for k := range locks {
+		ordered = append(ordered, k)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].user != ordered[j].user {
+			return ordered[i].user < ordered[j].user
+		}
+		return ordered[i].market < ordered[j].market
+	})
+	for _, k := range ordered {
+		if err := r.ledger.lockBalanceMarket(ctx, tx, k.user, k.market); err != nil {
+			return fmt.Errorf("lock %s/%s: %w", k.user, k.market, err)
+		}
+	}
+
+	for i, l := range legs {
+		if err := r.applyFillLeg(ctx, tx, l); err != nil {
+			return fmt.Errorf("leg %d (%s %s %s): %w", i, l.Op, l.UserID, l.Asset, err)
+		}
+	}
+	for i, f := range fees {
+		if f.Category == "futures" || f.Category == "liquidation" {
+			if err := r.ledger.debitBalanceMarketTx(ctx, tx, f.PayerUserID, "FUTURES", f.Asset, f.Amount); err != nil {
+				return fmt.Errorf("fee %d futures debit: %w", i, err)
+			}
+		}
+		if err := r.settleFeeTx(ctx, tx, f.PayerUserID, f.Asset, f.Amount, f.TradeRef, f.Category); err != nil {
+			return fmt.Errorf("fee %d routing: %w", i, err)
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (r *ReferralRepo) applyFillLeg(ctx context.Context, tx pgx.Tx, l FillLeg) error {
+	switch l.Op {
+	case "credit":
+		return r.ledger.creditBalanceMarketTx(ctx, tx, l.UserID, l.Market, l.Asset, l.Amount)
+	case "debit":
+		return r.ledger.debitBalanceMarketTx(ctx, tx, l.UserID, l.Market, l.Asset, l.Amount)
+	case "settle_locked":
+		normalized, column, err := normalizeAsset(l.Asset)
+		if err != nil {
+			return err
+		}
+		lockedColumn := lockedColumns[normalized]
+		tag, err := tx.Exec(ctx,
+			`UPDATE user_balances
+			 SET `+column+` = `+column+` - $2::numeric,
+			     `+lockedColumn+` = `+lockedColumn+` - $2::numeric,
+			     updated_at = now()
+			 WHERE user_id = $1 AND market_type = $3
+			   AND `+column+` >= $2::numeric AND `+lockedColumn+` >= $2::numeric`,
+			l.UserID, l.Amount, l.Market)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			// Refuse rather than clamp: a locked shortfall means the reservation
+			// no longer covers this fill, which must not be hidden.
+			return fmt.Errorf("insufficient %s locked or available balance to settle", normalized)
+		}
+		return nil
+	}
+	return fmt.Errorf("unknown op %q", l.Op)
+}
+
+func fillFingerprint(legs []FillLeg, fees []FillFee) (string, error) {
+	b, err := json.Marshal(struct {
+		Legs []FillLeg `json:"legs"`
+		Fees []FillFee `json:"fees"`
+	}{legs, fees})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return "fill:" + hex.EncodeToString(sum[:]), nil
+}

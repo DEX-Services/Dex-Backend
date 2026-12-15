@@ -56,6 +56,9 @@ func liveFixtureUser(t *testing.T, pool *pgxpool.Pool, label string) string {
 		if _, err := pool.Exec(cctx, `DELETE FROM user_balances WHERE user_id = $1`, user.ID); err != nil {
 			t.Errorf("cleanup user_balances %s: %v", user.ID, err)
 		}
+		if _, err := pool.Exec(cctx, `DELETE FROM platform_treasury_entries WHERE account_id = $1`, user.ID); err != nil {
+			t.Errorf("cleanup platform_treasury_entries %s: %v", user.ID, err)
+		}
 		if _, err := pool.Exec(cctx, `DELETE FROM users WHERE id = $1`, user.ID); err != nil {
 			t.Errorf("cleanup users %s: %v (fixture left behind)", user.ID, err)
 		}
