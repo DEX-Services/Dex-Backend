@@ -14,12 +14,18 @@
 -- rows, then decide per row which order keeps the ID (the others get NULL).
 --
 -- ---------------------------------------------------------------------------
--- Step 0: pre-check (read-only). Must return 0 rows before step 2.
-SELECT account_id, client_order_id, count(*)
-FROM orders
-WHERE client_order_id IS NOT NULL AND client_order_id <> ''
-GROUP BY account_id, client_order_id
-HAVING count(*) > 1;
+-- Step 0: pre-check (read-only). Enforced: psql exits non-zero when duplicates
+-- exist (requires running with -v ON_ERROR_STOP=1, as the test harness does).
+SELECT count(*) AS dup_groups FROM (
+    SELECT account_id, client_order_id
+    FROM orders
+    WHERE client_order_id IS NOT NULL AND client_order_id <> ''
+    GROUP BY account_id, client_order_id
+    HAVING count(*) > 1
+) d \gset
+\if :dup_groups
+  DO $$ BEGIN RAISE EXCEPTION 'ABORT: duplicate (account_id, client_order_id) groups exist; review before migrating'; END $$;
+\endif
 
 -- ---------------------------------------------------------------------------
 -- Step 1: fingerprint column. Nullable with no default, so on PostgreSQL 11+
