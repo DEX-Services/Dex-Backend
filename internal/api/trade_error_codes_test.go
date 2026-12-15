@@ -75,6 +75,40 @@ func TestCancel_NotRestingIsOrderNotOpen(t *testing.T) {
 	assertErrorCode(t, w, http.StatusNotFound, "order_not_open")
 }
 
+// A cancel whose response is lost has no proven outcome. The gateway must not
+// report order_not_open for it, because that would tell the client the order
+// is terminal when the cancel may in fact have succeeded.
+func TestCancel_LostResponseIsNotOrderNotOpen(t *testing.T) {
+	ts, jwt := newTestTradeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		panic(http.ErrAbortHandler)
+	})
+	body := `{"symbol":"BTC-USDT","market":"SPOT","orderId":"o1"}`
+	w := httptest.NewRecorder()
+	ts.Cancel(w, sessionRequest(t, jwt, "user-A", http.MethodPost, "/trade/cancel", body))
+	var got map[string]string
+	_ = json.Unmarshal(w.Body.Bytes(), &got)
+	if got["code"] == "order_not_open" {
+		t.Fatalf("lost cancel reported order_not_open: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if w.Code < 500 {
+		t.Fatalf("lost cancel status=%d, want a 5xx so the caller treats it as unknown", w.Code)
+	}
+}
+
+// A successful engine cancel is passed through unchanged.
+func TestCancel_SuccessIsForwarded(t *testing.T) {
+	ts, jwt := newTestTradeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"orderId":"o1","status":"CANCELLED"}`))
+	})
+	body := `{"symbol":"BTC-USDT","market":"SPOT","orderId":"o1"}`
+	w := httptest.NewRecorder()
+	ts.Cancel(w, sessionRequest(t, jwt, "user-A", http.MethodPost, "/trade/cancel", body))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s, want 200", w.Code, w.Body.String())
+	}
+}
+
 func assertErrorCode(t *testing.T, w *httptest.ResponseRecorder, status int, code string) {
 	t.Helper()
 	if w.Code != status {
