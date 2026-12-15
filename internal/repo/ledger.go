@@ -117,9 +117,9 @@ var ErrIdempotencyKeyReused = fmt.Errorf("idempotency key already used for a dif
 // checkIdempotency looks up (endpoint, key) inside tx. found=true means a
 // prior attempt already completed and the caller should skip re-applying
 // the mutation (fingerprint must match — see ErrIdempotencyKeyReused).
-// recordIdempotency must be called inside the same transaction after the
-// mutation succeeds, so the dedup row and the balance change commit or roll
-// back together — a crash between them is impossible by construction.
+// It is only used by claimIdempotency; mutations call claimIdempotency before
+// they change balances, so the key row and the balance change commit or roll
+// back together.
 func checkIdempotency(ctx context.Context, tx pgx.Tx, endpoint, key, fingerprint string) (found bool, err error) {
 	if key == "" {
 		return false, nil
@@ -166,14 +166,6 @@ func claimIdempotency(ctx context.Context, tx pgx.Tx, endpoint, key, fingerprint
 		return false, fmt.Errorf("idempotency key %s/%s conflicted but no committed row was visible", endpoint, key)
 	}
 	return true, nil
-}
-
-func recordIdempotency(ctx context.Context, tx pgx.Tx, endpoint, key, fingerprint string) error {
-	if key == "" {
-		return nil
-	}
-	_, err := tx.Exec(ctx, `INSERT INTO internal_idempotency_keys (endpoint, key, request) VALUES ($1, $2, $3)`, endpoint, key, fingerprint)
-	return err
 }
 
 func (r *LedgerRepo) lockUser(ctx context.Context, tx pgx.Tx, userID string) error {
@@ -477,7 +469,7 @@ func (r *LedgerRepo) LockBalanceMarketIdempotent(ctx context.Context, userID, ma
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	fingerprint := fmt.Sprintf("lock:%s:%s:%s:%s", userID, market, asset, amountRaw)
-	found, err := checkIdempotency(ctx, tx, "/internal/balance/lock", idempotencyKey, fingerprint)
+	found, err := claimIdempotency(ctx, tx, "/internal/balance/lock", idempotencyKey, fingerprint)
 	if err != nil {
 		return err
 	}
@@ -500,9 +492,6 @@ func (r *LedgerRepo) LockBalanceMarketIdempotent(ctx context.Context, userID, ma
 	}
 	if commandTag.RowsAffected() == 0 {
 		return fmt.Errorf("insufficient %s balance to lock", normalized)
-	}
-	if err := recordIdempotency(ctx, tx, "/internal/balance/lock", idempotencyKey, fingerprint); err != nil {
-		return err
 	}
 	return tx.Commit(ctx)
 }
@@ -576,7 +565,7 @@ func (r *LedgerRepo) UnlockBalanceMarketIdempotent(ctx context.Context, userID, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	fingerprint := fmt.Sprintf("unlock:%s:%s:%s:%s", userID, market, asset, amountRaw)
-	found, err := checkIdempotency(ctx, tx, "/internal/balance/unlock", idempotencyKey, fingerprint)
+	found, err := claimIdempotency(ctx, tx, "/internal/balance/unlock", idempotencyKey, fingerprint)
 	if err != nil {
 		return err
 	}
@@ -590,9 +579,6 @@ func (r *LedgerRepo) UnlockBalanceMarketIdempotent(ctx context.Context, userID, 
 		`UPDATE user_balances SET `+lockedColumn+` = GREATEST(0, `+lockedColumn+` - $2::numeric), updated_at = now()
 		 WHERE user_id = $1 AND market_type = $3`,
 		userID, amountRaw, market); err != nil {
-		return err
-	}
-	if err := recordIdempotency(ctx, tx, "/internal/balance/unlock", idempotencyKey, fingerprint); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -854,7 +840,7 @@ func (r *LedgerRepo) SettleLockedDebitMarketIdempotent(ctx context.Context, user
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	fingerprint := fmt.Sprintf("settle:%s:%s:%s:%s", userID, market, asset, amountRaw)
-	found, err := checkIdempotency(ctx, tx, "/internal/balance/settle", idempotencyKey, fingerprint)
+	found, err := claimIdempotency(ctx, tx, "/internal/balance/settle", idempotencyKey, fingerprint)
 	if err != nil {
 		return err
 	}
@@ -876,9 +862,6 @@ func (r *LedgerRepo) SettleLockedDebitMarketIdempotent(ctx context.Context, user
 	}
 	if commandTag.RowsAffected() == 0 {
 		return fmt.Errorf("insufficient %s balance to settle", normalized)
-	}
-	if err := recordIdempotency(ctx, tx, "/internal/balance/settle", idempotencyKey, fingerprint); err != nil {
-		return err
 	}
 	return tx.Commit(ctx)
 }
@@ -1005,7 +988,7 @@ func (r *LedgerRepo) CreditBalanceMarketIdempotent(ctx context.Context, userID, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	fingerprint := fmt.Sprintf("credit:%s:%s:%s:%s", userID, market, asset, amountRaw)
-	found, err := checkIdempotency(ctx, tx, "/internal/balance/credit", idempotencyKey, fingerprint)
+	found, err := claimIdempotency(ctx, tx, "/internal/balance/credit", idempotencyKey, fingerprint)
 	if err != nil {
 		return err
 	}
@@ -1013,9 +996,6 @@ func (r *LedgerRepo) CreditBalanceMarketIdempotent(ctx context.Context, userID, 
 		return tx.Commit(ctx)
 	}
 	if err := r.creditBalanceMarketTx(ctx, tx, userID, market, asset, amountRaw); err != nil {
-		return err
-	}
-	if err := recordIdempotency(ctx, tx, "/internal/balance/credit", idempotencyKey, fingerprint); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -1050,7 +1030,7 @@ func (r *LedgerRepo) DebitBalanceMarketIdempotent(ctx context.Context, userID, m
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	fingerprint := fmt.Sprintf("debit:%s:%s:%s:%s", userID, market, asset, amountRaw)
-	found, err := checkIdempotency(ctx, tx, "/internal/balance/credit", idempotencyKey, fingerprint)
+	found, err := claimIdempotency(ctx, tx, "/internal/balance/credit", idempotencyKey, fingerprint)
 	if err != nil {
 		return err
 	}
@@ -1058,9 +1038,6 @@ func (r *LedgerRepo) DebitBalanceMarketIdempotent(ctx context.Context, userID, m
 		return tx.Commit(ctx)
 	}
 	if err := r.debitBalanceMarketTx(ctx, tx, userID, market, asset, amountRaw); err != nil {
-		return err
-	}
-	if err := recordIdempotency(ctx, tx, "/internal/balance/credit", idempotencyKey, fingerprint); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
