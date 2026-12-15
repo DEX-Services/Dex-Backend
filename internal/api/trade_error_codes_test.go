@@ -19,6 +19,7 @@ func TestOrder_ForwardsEngineErrorCodes(t *testing.T) {
 	}{
 		{"pending", `{"error":"not resubmitted","code":"client_order_pending"}`, http.StatusConflict, http.StatusConflict, "client_order_pending"},
 		{"conflict", `{"error":"used for a different order","code":"client_order_conflict"}`, http.StatusConflict, http.StatusConflict, "client_order_conflict"},
+		{"rejected before acceptance", `{"error":"invalid clientOrderId","code":"order_rejected"}`, http.StatusBadRequest, http.StatusBadRequest, "order_rejected"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
