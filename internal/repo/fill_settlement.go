@@ -18,6 +18,7 @@ const fillSettleEndpoint = "/internal/settlement/fill"
 // FillLeg is one balance effect of a matched fill. Op is one of:
 //   - "settle_locked": consume Amount from the user's locked and total balance
 //     (the matching engine already reserved it)
+//   - "unlock": release unused locked Amount without changing the total balance
 //   - "credit": add Amount to the user's available balance
 //   - "debit": subtract Amount from the user's available balance
 type FillLeg struct {
@@ -63,7 +64,7 @@ func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, leg
 		if l.UserID == "" {
 			return fmt.Errorf("leg %d: missing userId", i)
 		}
-		if l.Op != "settle_locked" && l.Op != "credit" && l.Op != "debit" {
+		if l.Op != "settle_locked" && l.Op != "credit" && l.Op != "debit" && l.Op != "unlock" {
 			return fmt.Errorf("leg %d: unknown op %q", i, l.Op)
 		}
 		if err := validatePositiveAmount(l.Amount); err != nil {
@@ -148,12 +149,20 @@ func (r *ReferralRepo) applyFillLeg(ctx context.Context, tx pgx.Tx, l FillLeg) e
 		return r.ledger.creditBalanceMarketTx(ctx, tx, l.UserID, l.Market, l.Asset, l.Amount)
 	case "debit":
 		return r.ledger.debitBalanceMarketTx(ctx, tx, l.UserID, l.Market, l.Asset, l.Amount)
-	case "settle_locked":
+	case "settle_locked", "unlock":
 		normalized, column, err := normalizeAsset(l.Asset)
 		if err != nil {
 			return err
 		}
 		lockedColumn := lockedColumns[normalized]
+		if l.Op == "unlock" {
+			tag, err := tx.Exec(ctx, `UPDATE user_balances SET `+lockedColumn+` = `+lockedColumn+` - $2::numeric, updated_at = now()
+				WHERE user_id = $1 AND market_type = $3 AND `+lockedColumn+` >= $2::numeric`, l.UserID, l.Amount, l.Market)
+			if err == nil && tag.RowsAffected() != 1 {
+				return fmt.Errorf("insufficient %s locked balance to release", normalized)
+			}
+			return err
+		}
 		tag, err := tx.Exec(ctx,
 			`UPDATE user_balances
 			 SET `+column+` = `+column+` - $2::numeric,
