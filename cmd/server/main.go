@@ -304,6 +304,7 @@ func main() {
 	mux.HandleFunc("/internal/prediction-wallet/available", walletSrv.InternalPredictionAvailable)
 	mux.HandleFunc("/admin/engine-backfill", walletSrv.AdminEngineBackfill)
 	mux.HandleFunc("/internal/engine-backfill", walletSrv.InternalEngineBackfill)
+	mux.HandleFunc("/internal/balance/locked", walletSrv.InternalLockedBalances)
 	mux.HandleFunc("/p2p/price", p2pSrv.Price)
 	mux.HandleFunc("/p2p/catalog", p2pSrv.Catalog)
 	mux.HandleFunc("/p2p/wallet", p2pSrv.Wallet)
