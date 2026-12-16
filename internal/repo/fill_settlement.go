@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"sort"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -89,6 +91,13 @@ func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, leg
 		}
 	}
 
+	funding := strings.HasPrefix(key, "funding:")
+	if funding {
+		if err := validateFundingBatch(legs, fees); err != nil {
+			return err
+		}
+	}
+
 	// Fingerprint after normalization so retries with equivalent input match.
 	fingerprint, err := fillFingerprint(legs, fees)
 	if err != nil {
@@ -126,6 +135,12 @@ func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, leg
 	}
 
 	for i, l := range legs {
+		if funding {
+			if err := r.applyFundingLeg(ctx, tx, l); err != nil {
+				return fmt.Errorf("funding leg %d: %w", i, err)
+			}
+			continue
+		}
 		if err := r.applyFillLeg(ctx, tx, l); err != nil {
 			return fmt.Errorf("leg %d (%s %s %s): %w", i, l.Op, l.UserID, l.Asset, err)
 		}
@@ -194,4 +209,61 @@ func fillFingerprint(legs []FillLeg, fees []FillFee) (string, error) {
 	}
 	sum := sha256.Sum256(b)
 	return "fill:" + hex.EncodeToString(sum[:]), nil
+}
+
+// A funding interval moves existing cash between futures wallets only.
+// Validate this independently of the engine before claiming the retry key.
+func validateFundingBatch(legs []FillLeg, fees []FillFee) error {
+	if len(fees) > 0 || len(legs) < 2 {
+		return errors.New("invalid funding batch")
+	}
+	seen := make(map[string]bool)
+	total := new(big.Int)
+	for _, leg := range legs {
+		if leg.Market != "FUTURES" || leg.Asset != legs[0].Asset || seen[leg.UserID] {
+			return errors.New("funding requires distinct futures wallets in one asset")
+		}
+		seen[leg.UserID] = true
+		amount, ok := new(big.Int).SetString(leg.Amount, 10)
+		if !ok || amount.Sign() <= 0 {
+			return errors.New("invalid funding amount")
+		}
+		switch leg.Op {
+		case "debit":
+			total.Sub(total, amount)
+		case "credit":
+			total.Add(total, amount)
+		default:
+			return errors.New("invalid funding operation")
+		}
+	}
+	if total.Sign() != 0 {
+		return errors.New("funding debits and credits do not balance")
+	}
+	return nil
+}
+
+// The caller locked all affected rows in deterministic order. Unlike a
+// liquidation, funding must not spend cash reserved by an unrelated order.
+func (r *ReferralRepo) applyFundingLeg(ctx context.Context, tx pgx.Tx, l FillLeg) error {
+	asset, column, err := normalizeAsset(l.Asset)
+	if err != nil {
+		return err
+	}
+	delta := l.Amount
+	if l.Op == "debit" {
+		delta = "-" + delta
+	}
+	tag, err := tx.Exec(ctx, `UPDATE user_balances SET `+column+`=`+column+`+$2::numeric,updated_at=now()
+        WHERE user_id=$1 AND market_type='FUTURES' AND `+column+`+$2::numeric>=`+lockedColumns[asset], l.UserID, delta)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("insufficient available %s in futures wallet %s", asset, l.UserID)
+	}
+	// A past failed backfill can carry a stale pre-funding amount. Force the
+	// next startup to use the updated balance, including a zero balance.
+	_, err = tx.Exec(ctx, `DELETE FROM engine_backfill_failures WHERE user_id=$1 AND market_type='FUTURES' AND asset=$2`, l.UserID, asset)
+	return err
 }
