@@ -220,9 +220,52 @@ func consumeSpotFOKReservation(ctx context.Context, tx pgx.Tx, leg FillLeg, orde
 		return err
 	}
 	if tag.RowsAffected() != 1 {
-		return errors.New("missing or insufficient order-owned Spot FOK reservation")
+		return explainUnprovenSpotFOKReservation(ctx, tx, leg, orderID, exact)
 	}
 	return nil
+}
+
+var (
+	errSpotFOKOwnedMismatch       = errors.New("order-owned Spot FOK reservation does not match the requested release")
+	errSpotFOKOwnedMissing        = errors.New("no order-owned Spot FOK reservation")
+	errSpotFOKLegacyReceipt       = errors.New("legacy Spot FOK acquisition receipt matches, but remaining ownership is unproven; hold for reconciliation")
+	errSpotFOKLegacyUnknown       = errors.New("legacy Spot FOK acquisition receipt is missing or does not match; hold for reconciliation")
+	errSpotFOKEvidenceUnavailable = errors.New("Spot FOK reservation evidence unavailable; hold for reconciliation")
+)
+
+// These reads are diagnostic only. A legacy acquisition receipt does not
+// identify the effect of later pooled unlock/debit operations. Neither that
+// receipt nor any pooled balance may authorize a first-time release.
+func explainUnprovenSpotFOKReservation(ctx context.Context, tx pgx.Tx, leg FillLeg, orderID string, exact bool) error {
+	var owned bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM spot_fok_reservations WHERE order_id=$1)`, orderID).Scan(&owned); err != nil {
+		return errSpotFOKEvidenceUnavailable
+	}
+	if owned {
+		return errSpotFOKOwnedMismatch
+	}
+	if !exact { // Only the rejected-FOK journal path concerns old acquisitions.
+		return errSpotFOKOwnedMissing
+	}
+	var receipt string
+	err := tx.QueryRow(ctx, `SELECT request FROM internal_idempotency_keys WHERE endpoint=$1 AND key=$2`,
+		balanceLockEndpoint, orderID).Scan(&receipt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return classifyLegacySpotFOKProof(leg, nil)
+	}
+	if err != nil {
+		return errSpotFOKEvidenceUnavailable
+	}
+	return classifyLegacySpotFOKProof(leg, &receipt)
+}
+
+func classifyLegacySpotFOKProof(leg FillLeg, receipt *string) error {
+	asset, _, err := normalizeAsset(leg.Asset)
+	if err == nil && leg.Market == "SPOT" && receipt != nil &&
+		*receipt == walletLockFingerprint(leg.UserID, leg.Market, asset, leg.Amount) {
+		return errSpotFOKLegacyReceipt
+	}
+	return errSpotFOKLegacyUnknown
 }
 
 func (r *ReferralRepo) applyFillLeg(ctx context.Context, tx pgx.Tx, l FillLeg) error {

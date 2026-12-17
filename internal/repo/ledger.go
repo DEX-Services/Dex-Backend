@@ -464,6 +464,14 @@ func (r *LedgerRepo) LockSpotFOKReservation(ctx context.Context, userID, market,
 	return r.lockBalanceMarketIdempotent(ctx, userID, market, asset, amountRaw, orderID, orderID)
 }
 
+const balanceLockEndpoint = "/internal/balance/lock"
+
+// walletLockFingerprint is the on-disk idempotency format for wallet locks.
+// Keep the caller's asset and amount spelling for historical receipts.
+func walletLockFingerprint(userID, market, asset, amountRaw string) string {
+	return fmt.Sprintf("lock:%s:%s:%s:%s", userID, market, asset, amountRaw)
+}
+
 func (r *LedgerRepo) lockBalanceMarketIdempotent(ctx context.Context, userID, market, asset, amountRaw, idempotencyKey, spotFOKOrderID string) error {
 	normalized, column, err := normalizeAsset(asset)
 	if err != nil {
@@ -482,8 +490,8 @@ func (r *LedgerRepo) lockBalanceMarketIdempotent(ctx context.Context, userID, ma
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	fingerprint := fmt.Sprintf("lock:%s:%s:%s:%s", userID, market, asset, amountRaw)
-	endpoint := "/internal/balance/lock"
+	fingerprint := walletLockFingerprint(userID, market, asset, amountRaw)
+	endpoint := balanceLockEndpoint
 	if spotFOKOrderID != "" {
 		endpoint = "/internal/balance/spot-fok-lock"
 	}
