@@ -89,6 +89,7 @@ func (c *Client) SubmitAttachedOrder(ctx context.Context, attached AttachedOrder
 		q.Set("leverage", fmt.Sprintf("%d", *attached.Parent.Leverage))
 	}
 	setOptional(q, "marginMode", attached.Parent.MarginMode)
+	setOptional(q, "clientOrderId", attached.Parent.ClientOrderID)
 	// TakeProfit is always a LIMIT-style leg on the engine (parseLegSpec's
 	// "tp" group only ever reads its Price field into the group's
 	// LimitPrice — see attached_order.go — never a StopPrice), while
