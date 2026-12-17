@@ -36,11 +36,12 @@ type FillLeg struct {
 // For category "futures" the payer's FUTURES balance is also debited, matching
 // SettleFeeIdempotent.
 type FillFee struct {
-	PayerUserID string `json:"payerUserId"`
-	Asset       string `json:"asset"`
-	Amount      string `json:"amount"`
-	Category    string `json:"category"`
-	TradeRef    string `json:"tradeRef"`
+	PayerUserID   string `json:"payerUserId"`
+	Asset         string `json:"asset"`
+	Amount        string `json:"amount"`
+	Category      string `json:"category"`
+	TradeRef      string `json:"tradeRef"`
+	FromAvailable bool   `json:"fromAvailable,omitempty"`
 }
 
 // SettleFillIdempotent applies every leg and every fee of one fill in a single
@@ -66,7 +67,7 @@ func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, leg
 		if l.UserID == "" {
 			return fmt.Errorf("leg %d: missing userId", i)
 		}
-		if l.Op != "settle_locked" && l.Op != "credit" && l.Op != "debit" && l.Op != "unlock" {
+		if l.Op != "settle_locked" && l.Op != "credit" && l.Op != "debit" && l.Op != "debit_free" && l.Op != "unlock" {
 			return fmt.Errorf("leg %d: unknown op %q", i, l.Op)
 		}
 		if err := validatePositiveAmount(l.Amount); err != nil {
@@ -75,6 +76,9 @@ func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, leg
 		m, err := normalizeMarket(l.Market)
 		if err != nil {
 			return fmt.Errorf("leg %d: %w", i, err)
+		}
+		if l.Op == "debit_free" && m != "FUTURES" {
+			return fmt.Errorf("leg %d: debit_free is restricted to futures", i)
 		}
 		l.Market = m
 		locks[lockKey{l.UserID, m}] = struct{}{}
@@ -85,6 +89,9 @@ func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, leg
 		}
 		if err := validatePositiveAmount(f.Amount); err != nil {
 			return fmt.Errorf("fee %d: %w", i, err)
+		}
+		if f.FromAvailable && f.Category != "futures" && f.Category != "liquidation" {
+			return fmt.Errorf("fee %d: available-only payment is restricted to futures", i)
 		}
 		if f.Category == "futures" || f.Category == "liquidation" {
 			locks[lockKey{f.PayerUserID, "FUTURES"}] = struct{}{}
@@ -147,7 +154,15 @@ func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, leg
 	}
 	for i, f := range fees {
 		if f.Category == "futures" || f.Category == "liquidation" {
-			if err := r.ledger.debitBalanceMarketTx(ctx, tx, f.PayerUserID, "FUTURES", f.Asset, f.Amount); err != nil {
+			var err error
+			if f.FromAvailable {
+				err = r.debitAvailableFillTx(ctx, tx, f.PayerUserID, f.Asset, f.Amount)
+			} else {
+				// Retain exact behavior for effects journaled before the
+				// switch, so their existing idempotency keys remain valid.
+				err = r.ledger.debitBalanceMarketTx(ctx, tx, f.PayerUserID, "FUTURES", f.Asset, f.Amount)
+			}
+			if err != nil {
 				return fmt.Errorf("fee %d futures debit: %w", i, err)
 			}
 		}
@@ -164,6 +179,8 @@ func (r *ReferralRepo) applyFillLeg(ctx context.Context, tx pgx.Tx, l FillLeg) e
 		return r.ledger.creditBalanceMarketTx(ctx, tx, l.UserID, l.Market, l.Asset, l.Amount)
 	case "debit":
 		return r.ledger.debitBalanceMarketTx(ctx, tx, l.UserID, l.Market, l.Asset, l.Amount)
+	case "debit_free":
+		return r.debitAvailableFillTx(ctx, tx, l.UserID, l.Asset, l.Amount)
 	case "settle_locked", "unlock":
 		normalized, column, err := normalizeAsset(l.Asset)
 		if err != nil {
@@ -197,6 +214,22 @@ func (r *ReferralRepo) applyFillLeg(ctx context.Context, tx pgx.Tx, l FillLeg) e
 		return nil
 	}
 	return fmt.Errorf("unknown op %q", l.Op)
+}
+
+func (r *ReferralRepo) debitAvailableFillTx(ctx context.Context, tx pgx.Tx, userID, asset, amount string) error {
+	normalized, column, err := normalizeAsset(asset)
+	if err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE user_balances SET `+column+` = `+column+` - $2::numeric, updated_at=now()
+		WHERE user_id=$1 AND market_type='FUTURES' AND `+column+` - `+lockedColumns[normalized]+` >= $2::numeric`, userID, amount)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("insufficient available %s for futures settlement", normalized)
+	}
+	return nil
 }
 
 func fillFingerprint(legs []FillLeg, fees []FillFee) (string, error) {

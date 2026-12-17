@@ -258,3 +258,35 @@ func TestFillSettlementConcurrentDuplicatesApplyOnce(t *testing.T) {
 		t.Fatalf("available = %s, want 900", avail)
 	}
 }
+
+func TestFillSettlementAvailableOnlyFeeKeepsExistingLock(t *testing.T) {
+	pool := tempFillPool(t) // explicit disposable DEX_TEMP_PG_URL only
+	ledger := NewLedgerRepo(pool)
+	refs := NewReferralRepo(pool, ledger)
+	ctx := context.Background()
+	user := fillUser(t, pool, ledger, "available-fee", "100")
+	lockFunds(t, pool, ledger, user, "100")
+	fee := FillFee{PayerUserID: user, Asset: "BI2XUSD", Amount: "1",
+		Category: "futures", TradeRef: uniqueFillKey("fee-ref"), FromAvailable: true}
+	if err := refs.SettleFillIdempotent(ctx, uniqueFillKey("fee-insufficient"), nil, []FillFee{fee}); err == nil {
+		t.Fatal("fee must not take from the unrelated lock")
+	}
+	if err := refs.SettleFillIdempotent(ctx, uniqueFillKey("loss-insufficient"), []FillLeg{
+		{UserID: user, Market: "FUTURES", Asset: "BI2XUSD", Op: "debit_free", Amount: "1"},
+	}, nil); err == nil {
+		t.Fatal("net closing loss must not take from the unrelated lock")
+	}
+	key := uniqueFillKey("close-pays-fee")
+	legs := []FillLeg{{UserID: user, Market: "FUTURES", Asset: "BI2XUSD", Op: "credit", Amount: "1"}}
+	for i := 0; i < 2; i++ {
+		if err := refs.SettleFillIdempotent(ctx, key, legs, []FillFee{fee}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if balance, locked := fillBalances(t, pool, user); balance != "100" || locked != "100" {
+		t.Fatalf("the fee must consume only the released equity, exactly once: balance=%s locked=%s", balance, locked)
+	}
+	if count := fillRowCount(t, pool, key); count != 1 {
+		t.Fatalf("idempotency receipts = %d; want one", count)
+	}
+}
