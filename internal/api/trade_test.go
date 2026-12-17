@@ -207,3 +207,36 @@ func TestAttachedOrder_RejectsBudget(t *testing.T) {
 		t.Fatalf("status=%d engineCalled=%v, want 400 and no engine call", w.Code, called)
 	}
 }
+
+func TestFundingHistoryIsPrivateAndUsesSessionAccount(t *testing.T) {
+	gotAccount := make(chan string, 1)
+	ts, jwt := newTestTradeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		gotAccount <- r.URL.Query().Get("account")
+		_, _ = w.Write([]byte(`{"payments":[{"symbol":"BTC","rate":"0.001","amount":"42","createdAt":"2026-01-01T00:00:00Z"}],"nextCursor":"next"}`))
+	})
+	const path = "/trade/funding-history?account=user-B"
+	w := httptest.NewRecorder()
+	ts.FundingHistory(w, httptest.NewRequest(http.MethodGet, path, nil))
+	if w.Code != http.StatusUnauthorized || len(gotAccount) != 0 {
+		t.Fatalf("unauthenticated funding request: %d %s", w.Code, w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	ts.FundingHistory(w, sessionRequest(t, jwt, "user-A", http.MethodGet, path, ""))
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("authenticated funding response: %d %s, headers %v", w.Code, w.Body.String(), w.Header())
+	}
+	if len(gotAccount) != 1 || <-gotAccount != "user-A" {
+		t.Fatal("engine query did not use the session account")
+	}
+	var got struct {
+		AccountID  string
+		Payments   []map[string]string
+		NextCursor string
+	}
+	err := json.Unmarshal(w.Body.Bytes(), &got)
+	if err != nil || got.AccountID != "user-A" || got.NextCursor != "next" ||
+		len(got.Payments) != 1 || got.Payments[0]["amount"] != "42" {
+		t.Fatalf("owner binding altered legacy history fields: %s (%v)", w.Body.String(), err)
+	}
+}

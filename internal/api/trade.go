@@ -737,6 +737,7 @@ func (s *TradeServer) Fills(w http.ResponseWriter, r *http.Request) {
 
 // FundingHistory returns the caller's persisted funding payments.
 func (s *TradeServer) FundingHistory(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -750,7 +751,10 @@ func (s *TradeServer) FundingHistory(w http.ResponseWriter, r *http.Request) {
 		s.tradeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, response)
+	writeJSON(w, http.StatusOK, struct {
+		engineclient.FundingHistoryResponse
+		AccountID string `json:"accountId"`
+	}{FundingHistoryResponse: response, AccountID: accountID})
 }
 
 // PnlHistory returns the caller's authoritative realized-PnL events.
