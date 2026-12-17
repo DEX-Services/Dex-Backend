@@ -2,6 +2,7 @@ package repo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -451,6 +452,19 @@ func (r *LedgerRepo) LockBalanceIdempotent(ctx context.Context, userID, asset, a
 // LockBalanceMarketIdempotent is LockBalanceMarket guarded by idempotencyKey
 // — see LockBalanceIdempotent's doc comment for the dedup semantics.
 func (r *LedgerRepo) LockBalanceMarketIdempotent(ctx context.Context, userID, market, asset, amountRaw, idempotencyKey string) error {
+	return r.lockBalanceMarketIdempotent(ctx, userID, market, asset, amountRaw, idempotencyKey, "")
+}
+
+// LockSpotFOKReservation proves ownership in the same transaction as the
+// wallet lock. Its order identifier is also the acquisition's retry key.
+func (r *LedgerRepo) LockSpotFOKReservation(ctx context.Context, userID, market, asset, amountRaw, orderID string) error {
+	if strings.TrimSpace(orderID) == "" || market != "SPOT" {
+		return errors.New("Spot FOK reservation requires a Spot wallet and an order ID")
+	}
+	return r.lockBalanceMarketIdempotent(ctx, userID, market, asset, amountRaw, orderID, orderID)
+}
+
+func (r *LedgerRepo) lockBalanceMarketIdempotent(ctx context.Context, userID, market, asset, amountRaw, idempotencyKey, spotFOKOrderID string) error {
 	normalized, column, err := normalizeAsset(asset)
 	if err != nil {
 		return err
@@ -469,7 +483,11 @@ func (r *LedgerRepo) LockBalanceMarketIdempotent(ctx context.Context, userID, ma
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	fingerprint := fmt.Sprintf("lock:%s:%s:%s:%s", userID, market, asset, amountRaw)
-	found, err := claimIdempotency(ctx, tx, "/internal/balance/lock", idempotencyKey, fingerprint)
+	endpoint := "/internal/balance/lock"
+	if spotFOKOrderID != "" {
+		endpoint = "/internal/balance/spot-fok-lock"
+	}
+	found, err := claimIdempotency(ctx, tx, endpoint, idempotencyKey, fingerprint)
 	if err != nil {
 		return err
 	}
@@ -492,6 +510,13 @@ func (r *LedgerRepo) LockBalanceMarketIdempotent(ctx context.Context, userID, ma
 	}
 	if commandTag.RowsAffected() == 0 {
 		return fmt.Errorf("insufficient %s balance to lock", normalized)
+	}
+	if spotFOKOrderID != "" {
+		if _, err := tx.Exec(ctx, `INSERT INTO spot_fok_reservations
+			(order_id, user_id, market_type, asset, remaining)
+			VALUES ($1, $2, $3, $4, $5::numeric)`, spotFOKOrderID, userID, market, normalized, amountRaw); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }

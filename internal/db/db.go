@@ -174,6 +174,7 @@ func New(ctx context.Context, connString string) (*pgxpool.Pool, error) {
 		{"seed partner accounts", seedPartnerAccounts},
 		{"P2P multi-asset support (USDT/USDC)", ensureP2PMultiAssetSupport},
 		{"user_balances market-type partition (Spot/Futures/Options)", ensureUserBalancesMarketType},
+		{"Spot FOK order reservations", ensureSpotFOKReservations},
 		{"engine_backfill_failures market-type partition", ensureEngineBackfillFailuresMarketType},
 		{"staking wallet tables", ensureStakingWalletTables},
 		{"prediction wallet tables", ensurePredictionWalletTables},
@@ -1281,6 +1282,55 @@ CREATE TABLE IF NOT EXISTS internal_idempotency_keys (
 );
 `
 
+// No reservation is inferred from a historical pooled balance.
+const ensureSpotFOKReservations = `
+CREATE TABLE IF NOT EXISTS spot_fok_reservations (
+    order_id TEXT PRIMARY KEY CHECK (order_id <> ''),
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    market_type TEXT NOT NULL CHECK (market_type = 'SPOT'),
+    asset TEXT NOT NULL,
+    remaining NUMERIC NOT NULL CHECK (remaining >= 0 AND scale(remaining) = 0)
+);
+CREATE INDEX IF NOT EXISTS spot_fok_reservations_active
+    ON spot_fok_reservations (user_id, market_type, asset) WHERE remaining > 0;
+
+-- Ordinary pooled balance writes must not spend active order-owned reserves.
+-- The owned effect lowers its proof row first, in the same transaction.
+CREATE OR REPLACE FUNCTION keep_spot_fok_reservations() RETURNS trigger AS $keep_spot_fok_reservations$
+DECLARE
+    active record;
+    balance jsonb := to_jsonb(NEW);
+BEGIN
+    FOR active IN
+        SELECT asset, SUM(remaining) AS amount
+        FROM spot_fok_reservations
+        WHERE user_id = NEW.user_id AND market_type = NEW.market_type AND remaining > 0
+        GROUP BY asset
+    LOOP
+        IF COALESCE((balance ->> (active.asset || '_locked'))::numeric, 0) < active.amount THEN
+            RAISE EXCEPTION 'Spot locked amount cannot drop below active order reservations';
+        END IF;
+    END LOOP;
+    RETURN NEW;
+END;
+$keep_spot_fok_reservations$ LANGUAGE plpgsql;
+
+DO $spot_fok_trigger$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger
+        WHERE tgrelid = 'user_balances'::regclass AND tgname = 'keep_spot_fok_reservations') THEN
+        CREATE TRIGGER keep_spot_fok_reservations
+            BEFORE UPDATE ON user_balances FOR EACH ROW
+            WHEN (NEW.market_type = 'SPOT' AND
+                (NEW."BTC_locked" < OLD."BTC_locked" OR NEW."USDC_locked" < OLD."USDC_locked" OR
+                 NEW."USDT_locked" < OLD."USDT_locked" OR NEW."BI2XUSD_locked" < OLD."BI2XUSD_locked" OR
+                 NEW."BI2X_locked" < OLD."BI2X_locked"))
+            EXECUTE FUNCTION keep_spot_fok_reservations();
+    END IF;
+END;
+$spot_fok_trigger$;
+`
+
 const ensureTreasuryEntryPredictionCategory = `
 DO $widen_treasury_entry_category$
 DECLARE
@@ -1686,7 +1736,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS user_balances_user_id_market_uidx ON user_bala
 
 CREATE INDEX IF NOT EXISTS user_balances_market_type_idx ON user_balances (market_type);
 `
-
 
 // ensureP2PMultiCurrency extends P2P beyond INR/India: free-form per-method
 // account details (a country's bank/wallet fields differ), a snapshot of those

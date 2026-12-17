@@ -6,17 +6,17 @@ import (
 )
 
 func TestFundingBatchGuards(t *testing.T) {
-	a := FillLeg{"a", "FUTURES", "BI2XUSD", "debit", "10"}
-	b := FillLeg{"b", "FUTURES", "BI2XUSD", "credit", "10"}
+	a := FillLeg{UserID: "a", Market: "FUTURES", Asset: "BI2XUSD", Op: "debit", Amount: "10"}
+	b := FillLeg{UserID: "b", Market: "FUTURES", Asset: "BI2XUSD", Op: "credit", Amount: "10"}
 	if err := validateFundingBatch([]FillLeg{a, b}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, leg := range []FillLeg{
-		{"a", "FUTURES", "BI2XUSD", "credit", "10"},
-		{"b", "SPOT", "BI2XUSD", "credit", "10"},
-		{"b", "FUTURES", "USDC", "credit", "10"},
-		{"b", "FUTURES", "BI2XUSD", "credit", "11"},
-		{"b", "FUTURES", "BI2XUSD", "unlock", "10"},
+		{UserID: "a", Market: "FUTURES", Asset: "BI2XUSD", Op: "credit", Amount: "10"},
+		{UserID: "b", Market: "SPOT", Asset: "BI2XUSD", Op: "credit", Amount: "10"},
+		{UserID: "b", Market: "FUTURES", Asset: "USDC", Op: "credit", Amount: "10"},
+		{UserID: "b", Market: "FUTURES", Asset: "BI2XUSD", Op: "credit", Amount: "11"},
+		{UserID: "b", Market: "FUTURES", Asset: "BI2XUSD", Op: "unlock", Amount: "10"},
 	} {
 		if validateFundingBatch([]FillLeg{a, leg}, nil) == nil {
 			t.Fatalf("accepted %+v", leg)
@@ -41,8 +41,8 @@ func TestFundingBatchAtomicReplayAndBackfill(t *testing.T) {
 	key := "funding:" + uniqueFillKey("once")
 	pay := func(amount string) error {
 		return refs.SettleFillIdempotent(ctx, key, []FillLeg{
-			{recipient, "FUTURES", "BI2XUSD", "credit", amount},
-			{payer, "FUTURES", "BI2XUSD", "debit", amount},
+			{UserID: recipient, Market: "FUTURES", Asset: "BI2XUSD", Op: "credit", Amount: amount},
+			{UserID: payer, Market: "FUTURES", Asset: "BI2XUSD", Op: "debit", Amount: amount},
 		}, nil)
 	}
 	if pay("101") == nil || fillRowCount(t, pool, key) != 0 {

@@ -285,6 +285,7 @@ func main() {
 	mux.HandleFunc("/admin/withdraw-recover", walletSrv.AdminRecoverWithdrawal)
 	mux.HandleFunc("/internal/user/ensure", walletSrv.InternalEnsureUser)
 	mux.HandleFunc("/internal/balance/lock", walletSrv.InternalLockBalance)
+	mux.HandleFunc("/internal/balance/spot-fok-lock", walletSrv.InternalLockSpotFOK)
 	mux.HandleFunc("/internal/balance/unlock", walletSrv.InternalUnlockBalance)
 	mux.HandleFunc("/internal/balance/replace-locks", walletSrv.InternalReplaceLocks)
 	mux.HandleFunc("/internal/balance/release-locks", walletSrv.InternalReleaseLocks)

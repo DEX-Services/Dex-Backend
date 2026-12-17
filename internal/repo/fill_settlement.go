@@ -24,11 +24,12 @@ const fillSettleEndpoint = "/internal/settlement/fill"
 //   - "credit": add Amount to the user's available balance
 //   - "debit": subtract Amount from the user's available balance
 type FillLeg struct {
-	UserID string `json:"userId"`
-	Market string `json:"market"`
-	Asset  string `json:"asset"`
-	Op     string `json:"op"`
-	Amount string `json:"amount"`
+	UserID         string `json:"userId"`
+	Market         string `json:"market"`
+	Asset          string `json:"asset"`
+	Op             string `json:"op"`
+	Amount         string `json:"amount"`
+	SpotFOKOrderID string `json:"spotFokOrderId,omitempty"`
 }
 
 // FillFee is a fee that must be routed to referrers or the treasury as part of
@@ -80,6 +81,9 @@ func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, leg
 		if l.Op == "debit_free" && m != "FUTURES" {
 			return fmt.Errorf("leg %d: debit_free is restricted to futures", i)
 		}
+		if l.SpotFOKOrderID != "" && (m != "SPOT" || (l.Op != "unlock" && l.Op != "settle_locked")) {
+			return fmt.Errorf("leg %d: invalid Spot FOK reservation effect", i)
+		}
 		l.Market = m
 		locks[lockKey{l.UserID, m}] = struct{}{}
 	}
@@ -105,6 +109,12 @@ func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, leg
 		}
 	}
 
+	// Existing completed releases retain their old fingerprint. The order
+	// ID encoded in the journal key is used only for an unapplied effect.
+	rejectOrderID, err := spotFOKRejectOrderID(key, legs, fees)
+	if err != nil {
+		return err
+	}
 	// Fingerprint after normalization so retries with equivalent input match.
 	fingerprint, err := fillFingerprint(legs, fees)
 	if err != nil {
@@ -148,6 +158,15 @@ func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, leg
 			}
 			continue
 		}
+		orderID := l.SpotFOKOrderID
+		if rejectOrderID != "" {
+			orderID = rejectOrderID
+		}
+		if orderID != "" {
+			if err := consumeSpotFOKReservation(ctx, tx, l, orderID, rejectOrderID != ""); err != nil {
+				return fmt.Errorf("leg %d: %w", i, err)
+			}
+		}
 		if err := r.applyFillLeg(ctx, tx, l); err != nil {
 			return fmt.Errorf("leg %d (%s %s %s): %w", i, l.Op, l.UserID, l.Asset, err)
 		}
@@ -171,6 +190,39 @@ func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, leg
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+// spotFOKRejectOrderID recognizes the immutable release key already used by
+// the engine journal. No fee, fill, or second leg can share this effect.
+func spotFOKRejectOrderID(key string, legs []FillLeg, fees []FillFee) (string, error) {
+	const prefix, suffix = "spot-fok-reject:", ":reject-unlock"
+	if !strings.HasPrefix(key, prefix) {
+		return "", nil
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(key, prefix), suffix)
+	if !strings.HasSuffix(key, suffix) || strings.TrimSpace(id) == "" || len(legs) != 1 || len(fees) != 0 ||
+		legs[0].Market != "SPOT" || legs[0].Op != "unlock" || (legs[0].SpotFOKOrderID != "" && legs[0].SpotFOKOrderID != id) {
+		return "", errors.New("invalid Spot FOK rejection release")
+	}
+	return id, nil
+}
+
+func consumeSpotFOKReservation(ctx context.Context, tx pgx.Tx, leg FillLeg, orderID string, exact bool) error {
+	asset, _, err := normalizeAsset(leg.Asset)
+	if err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE spot_fok_reservations SET remaining = remaining - $5::numeric
+       WHERE order_id = $1 AND user_id = $2 AND market_type = $3 AND asset = $4
+         AND remaining >= $5::numeric AND (NOT $6::boolean OR remaining = $5::numeric)`,
+		orderID, leg.UserID, leg.Market, asset, leg.Amount, exact)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("missing or insufficient order-owned Spot FOK reservation")
+	}
+	return nil
 }
 
 func (r *ReferralRepo) applyFillLeg(ctx context.Context, tx pgx.Tx, l FillLeg) error {

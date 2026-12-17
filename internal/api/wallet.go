@@ -1062,6 +1062,27 @@ func (s *WalletServer) InternalLockBalance(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]string{"status": "locked"})
 }
 
+// InternalLockSpotFOK records an order-owned hold for new Spot FOK orders.
+func (s *WalletServer) InternalLockSpotFOK(w http.ResponseWriter, r *http.Request) {
+	if !s.checkEngineSecret(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req internalLockBody
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.UserID == "" {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := s.Ledger.LockSpotFOKReservation(r.Context(), req.UserID, req.Market, req.Asset, req.Amount, r.Header.Get("Idempotency-Key")); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "locked"})
+}
+
 // InternalUnlockBalance: POST /internal/balance/unlock {userId, asset, amount}
 // Called by the matching-engine when a reservation is released (order cancelled,
 // rejected, or partially filled).
