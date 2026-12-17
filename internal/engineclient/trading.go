@@ -52,13 +52,14 @@ type AttachedOrder struct {
 // AttachedOrderResponse is the payload from the engine's atomic
 // POST /attached-order.
 type AttachedOrderResponse struct {
-	OrderID      string `json:"orderId"`
-	Status       string `json:"status"`
-	Filled       string `json:"filled"`
-	Trades       int    `json:"trades"`
-	GroupID      string `json:"groupId,omitempty"`
-	TakeProfitID string `json:"takeProfitId,omitempty"`
-	StopLossID   string `json:"stopLossId,omitempty"`
+	OrderID           string `json:"orderId"`
+	Status            string `json:"status"`
+	Filled            string `json:"filled"`
+	Trades            int    `json:"trades"`
+	GroupID           string `json:"groupId,omitempty"`
+	TakeProfitID      string `json:"takeProfitId,omitempty"`
+	StopLossID        string `json:"stopLossId,omitempty"`
+	ProtectionPending bool   `json:"protectionPending,omitempty"`
 }
 
 // SubmitAttachedOrder places the entry and its TP/SL legs as one atomic
@@ -101,10 +102,10 @@ func (c *Client) SubmitAttachedOrder(ctx context.Context, attached AttachedOrder
 	// frontend call site (TradePanel.tsx), which must submit the take-profit
 	// leg's target as Price, not StopPrice.
 	if attached.TakeProfit != nil {
-		setOptional(q, "tpPrice", attached.TakeProfit.Price)
+		q.Set("tpPrice", attached.TakeProfit.Price)
 	}
 	if attached.StopLoss != nil {
-		setOptional(q, "slStopPrice", attached.StopLoss.StopPrice)
+		q.Set("slStopPrice", attached.StopLoss.StopPrice)
 	}
 
 	var out AttachedOrderResponse
