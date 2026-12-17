@@ -36,6 +36,17 @@ type TradeOrder struct {
 	Budget string `json:"budget,omitempty"`
 }
 
+type SpotFeeResponse struct {
+	MakerRate string `json:"makerRate"`
+	TakerRate string `json:"takerRate"`
+}
+
+func (c *Client) SpotFees(ctx context.Context, account string) (SpotFeeResponse, error) {
+	var result SpotFeeResponse
+	err := c.tradeCall(ctx, http.MethodGet, "/spot-fees", url.Values{"account": {account}}, &result)
+	return result, err
+}
+
 type OrderResponse struct {
 	OrderID string `json:"orderId"`
 	Status  string `json:"status"`

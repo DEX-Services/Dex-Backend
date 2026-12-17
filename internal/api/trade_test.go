@@ -240,3 +240,28 @@ func TestFundingHistoryIsPrivateAndUsesSessionAccount(t *testing.T) {
 		t.Fatalf("owner binding altered legacy history fields: %s (%v)", w.Body.String(), err)
 	}
 }
+
+func TestSpotFeeQuoteUsesSessionAccount(t *testing.T) {
+	gotAccount := make(chan string, 1)
+	ts, jwt := newTestTradeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/spot-fees" {
+			t.Errorf("wrong engine path: %s", r.URL.Path)
+		}
+		gotAccount <- r.URL.Query().Get("account")
+		_, _ = w.Write([]byte(`{"makerRate":"0","takerRate":"0.0032"}`))
+	})
+	const path = "/trade/spot-fees?account=user-B"
+	w := httptest.NewRecorder()
+	ts.SpotFees(w, httptest.NewRequest(http.MethodGet, path, nil))
+	if w.Code != http.StatusUnauthorized || len(gotAccount) != 0 {
+		t.Fatalf("public quote: %d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	ts.SpotFees(w, sessionRequest(t, jwt, "user-A", http.MethodGet, path, ""))
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "private, no-store" ||
+		len(gotAccount) != 1 || <-gotAccount != "user-A" ||
+		!strings.Contains(w.Body.String(), `"accountId":"user-A"`) ||
+		!strings.Contains(w.Body.String(), `"makerRate":"0"`) {
+		t.Fatalf("session fee quote mismatch: %d %s", w.Code, w.Body.String())
+	}
+}

@@ -735,6 +735,28 @@ func (s *TradeServer) Fills(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, response)
 }
 
+// SpotFees returns the engine's effective quote for this session only.
+func (s *TradeServer) SpotFees(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	account, ok := s.claims(w, r)
+	if !ok {
+		return
+	}
+	rates, err := s.Engine.SpotFees(r.Context(), account)
+	if err != nil || rates.MakerRate == "" || rates.TakerRate == "" {
+		writeError(w, http.StatusServiceUnavailable, "Spot fee rates are unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		engineclient.SpotFeeResponse
+		AccountID string `json:"accountId"`
+	}{SpotFeeResponse: rates, AccountID: account})
+}
+
 // FundingHistory returns the caller's persisted funding payments.
 func (s *TradeServer) FundingHistory(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
