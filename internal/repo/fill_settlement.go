@@ -22,7 +22,9 @@ const fillSettleEndpoint = "/internal/settlement/fill"
 //     (the matching engine already reserved it)
 //   - "unlock": release unused locked Amount without changing the total balance
 //   - "credit": add Amount to the user's available balance
-//   - "debit": subtract Amount from the user's available balance
+//   - "debit": subtract Amount from the user's balance
+//   - "debit_free": debit only free Futures funds
+//   - "debit_spot_free": debit only free Spot funds, excluding withdrawals
 type FillLeg struct {
 	UserID         string `json:"userId"`
 	Market         string `json:"market"`
@@ -68,7 +70,7 @@ func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, leg
 		if l.UserID == "" {
 			return fmt.Errorf("leg %d: missing userId", i)
 		}
-		if l.Op != "settle_locked" && l.Op != "credit" && l.Op != "debit" && l.Op != "debit_free" && l.Op != "unlock" {
+		if l.Op != "settle_locked" && l.Op != "credit" && l.Op != "debit" && l.Op != "debit_free" && l.Op != "debit_spot_free" && l.Op != "unlock" {
 			return fmt.Errorf("leg %d: unknown op %q", i, l.Op)
 		}
 		if err := validatePositiveAmount(l.Amount); err != nil {
@@ -80,6 +82,9 @@ func (r *ReferralRepo) SettleFillIdempotent(ctx context.Context, key string, leg
 		}
 		if l.Op == "debit_free" && m != "FUTURES" {
 			return fmt.Errorf("leg %d: debit_free is restricted to futures", i)
+		}
+		if l.Op == "debit_spot_free" && (m != "SPOT" || !strings.HasPrefix(key, "spot:") || len(key) == len("spot:")) {
+			return fmt.Errorf("leg %d: debit_spot_free requires a Spot settlement key and Spot wallet", i)
 		}
 		if l.SpotFOKOrderID != "" && (m != "SPOT" || (l.Op != "unlock" && l.Op != "settle_locked")) {
 			return fmt.Errorf("leg %d: invalid Spot FOK reservation effect", i)
@@ -276,6 +281,8 @@ func (r *ReferralRepo) applyFillLeg(ctx context.Context, tx pgx.Tx, l FillLeg) e
 		return r.ledger.debitBalanceMarketTx(ctx, tx, l.UserID, l.Market, l.Asset, l.Amount)
 	case "debit_free":
 		return r.debitAvailableFillTx(ctx, tx, l.UserID, l.Asset, l.Amount)
+	case "debit_spot_free":
+		return r.debitSpotFreeFillTx(ctx, tx, l.UserID, l.Asset, l.Amount)
 	case "settle_locked", "unlock":
 		normalized, column, err := normalizeAsset(l.Asset)
 		if err != nil {
@@ -309,6 +316,29 @@ func (r *ReferralRepo) applyFillLeg(ctx context.Context, tx pgx.Tx, l FillLeg) e
 		return nil
 	}
 	return fmt.Errorf("unknown op %q", l.Op)
+}
+
+// The settlement transaction already holds this wallet row. Withdrawal
+// creation takes the same row lock before checking or recording a hold.
+func (r *ReferralRepo) debitSpotFreeFillTx(ctx context.Context, tx pgx.Tx, userID, asset, amount string) error {
+	normalized, column, err := normalizeAsset(asset)
+	if err != nil {
+		return err
+	}
+	pending, err := r.ledger.pendingWithdrawalHoldTx(ctx, tx, userID, normalized)
+	if err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE user_balances SET `+column+` = `+column+` - $2::numeric, updated_at=now()
+		WHERE user_id=$1 AND market_type='SPOT' AND `+column+` - `+lockedColumns[normalized]+` - $3::numeric >= $2::numeric`,
+		userID, amount, pending.String())
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("insufficient available %s for Spot settlement", normalized)
+	}
+	return nil
 }
 
 func (r *ReferralRepo) debitAvailableFillTx(ctx context.Context, tx pgx.Tx, userID, asset, amount string) error {

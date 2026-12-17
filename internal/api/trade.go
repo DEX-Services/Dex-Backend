@@ -178,9 +178,10 @@ type tradeOrderRequest struct {
 	// and reused on every retry. Absent means a legacy unprotected order.
 	ClientOrderID string `json:"clientOrderId,omitempty"`
 	// Budget is the maximum BI2XUSD to spend, including the opening fee.
-	Budget       string `json:"budget,omitempty"`
-	SpotMaxPrice string `json:"spotMaxPrice,omitempty"`
-	SpotMaxSpend string `json:"spotMaxSpend,omitempty"`
+	Budget          string          `json:"budget,omitempty"`
+	SpotMaxPrice    string          `json:"spotMaxPrice,omitempty"`
+	SpotMaxSpend    string          `json:"spotMaxSpend,omitempty"`
+	SpotQuoteBudget json.RawMessage `json:"spotQuoteBudget,omitempty"`
 }
 
 // maxClientOrderIDLen bounds caller-supplied IDs so a client cannot store
@@ -201,6 +202,44 @@ func validClientOrderID(id string) bool {
 		}
 	}
 	return true
+}
+
+// validSpotQuoteBudget accepts only positive plain decimals; the engine
+// remains authoritative for wallet precision and overflow.
+func validSpotQuoteBudget(s string) bool {
+	if len(s) == 0 || len(s) > 64 || s[0] == '.' || s[len(s)-1] == '.' {
+		return false
+	}
+	positive, dot := false, false
+	for _, c := range s {
+		switch {
+		case c == '.' && !dot:
+			dot = true
+		case c >= '0' && c <= '9':
+			positive = positive || c != '0'
+		default:
+			return false
+		}
+	}
+	return positive
+}
+
+func validBudgetBuyRequest(req tradeOrderRequest) bool {
+	return req.Symbol != "" && req.Market == "SPOT" && req.Side == "BUY" && req.Type == "MARKET" &&
+		(req.Qty == "" || req.Qty == "0") && req.Budget == "" &&
+		req.Price == "" && req.SpotMaxPrice == "" && req.SpotMaxSpend == "" &&
+		!req.ReduceOnly && req.StopPrice == "" && req.SlippageBps == nil && req.Leverage == nil &&
+		req.MarginMode == "" && req.OptionType == "" && req.Strike == "" && req.Expiry == "" &&
+		validClientOrderID(req.ClientOrderID)
+}
+
+// Old engines return the standard bare 404 for the dedicated endpoints. A
+// missing endpoint only proves this attempt was not executed: on rollback a
+// previously lost reply may still represent a completed order.
+func missingSpotBudgetEndpoint(err error) bool {
+	var engineErr *engineclient.Error
+	return errors.As(err, &engineErr) && engineErr.Status == http.StatusNotFound &&
+		strings.TrimSpace(engineErr.Message) == "404 page not found"
 }
 
 type tradeCancelRequest struct {
@@ -242,8 +281,17 @@ func (s *TradeServer) Order(w http.ResponseWriter, r *http.Request) {
 	req.Market = strings.ToUpper(strings.TrimSpace(req.Market))
 	req.Side = strings.ToUpper(strings.TrimSpace(req.Side))
 	req.Type = strings.ToUpper(strings.TrimSpace(req.Type))
+	var spotBudget string
+	if req.SpotQuoteBudget != nil {
+		if err := json.Unmarshal(req.SpotQuoteBudget, &spotBudget); err != nil ||
+			!validSpotQuoteBudget(spotBudget) || !validBudgetBuyRequest(req) {
+			writeErrorCode(w, http.StatusBadRequest, "order_rejected",
+				"Spot market buy requires a positive quote budget and a clientOrderId, without quantity or price limits")
+			return
+		}
+	}
 	// A budget order sizes itself in the engine, so qty is only required without a budget.
-	if req.Symbol == "" || req.Market == "" || req.Side == "" || (req.Qty == "" && req.Budget == "") {
+	if req.Symbol == "" || req.Market == "" || req.Side == "" || (req.Qty == "" && req.Budget == "" && spotBudget == "") {
 		writeError(w, http.StatusBadRequest, "symbol, market, side, and qty (or budget) are required")
 		return
 	}
@@ -266,11 +314,16 @@ func (s *TradeServer) Order(w http.ResponseWriter, r *http.Request) {
 		ReduceOnly: req.ReduceOnly, SlippageBps: req.SlippageBps, Leverage: req.Leverage,
 		MarginMode: req.MarginMode, OptionType: req.OptionType, Strike: req.Strike, Expiry: req.Expiry,
 		ClientOrderID: req.ClientOrderID, Budget: req.Budget,
-		SpotMaxPrice: req.SpotMaxPrice, SpotMaxSpend: req.SpotMaxSpend,
+		SpotMaxPrice: req.SpotMaxPrice, SpotMaxSpend: req.SpotMaxSpend, SpotQuoteBudget: spotBudget,
 	})
 	if err != nil {
 		if errors.Is(err, errAccountSlotBusy) {
 			writeError(w, http.StatusTooManyRequests, "too many concurrent orders for this account; retry shortly")
+			return
+		}
+		if spotBudget != "" && missingSpotBudgetEndpoint(err) {
+			writeErrorCode(w, http.StatusServiceUnavailable, "spot_budget_unavailable",
+				"Spot budget buys are unavailable; if retrying, keep the same clientOrderId")
 			return
 		}
 		s.tradeErrorFor(w, err, req.ClientOrderID != "")
@@ -609,6 +662,13 @@ func (s *TradeServer) AttachedOrder(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	if req.Parent.SpotQuoteBudget != nil ||
+		(req.TakeProfit != nil && req.TakeProfit.SpotQuoteBudget != nil) ||
+		(req.StopLoss != nil && req.StopLoss.SpotQuoteBudget != nil) {
+		writeErrorCode(w, http.StatusBadRequest, "order_rejected",
+			"Spot quote budgets are not supported on attached orders")
+		return
+	}
 	toOrder := func(in *tradeOrderRequest) *engineclient.TradeOrder {
 		if in == nil {
 			return nil
@@ -751,7 +811,26 @@ func (s *TradeServer) SpotBuyQuote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	result, err := s.Engine.SpotBuyQuote(r.Context(), account, q.Get("symbol"), q.Get("maxSpend"), q.Get("slippageBps"))
+	var result engineclient.SpotBuyQuoteResponse
+	var err error
+	switch q.Get("mode") {
+	case "budget":
+		symbol := strings.TrimSpace(q.Get("symbol"))
+		if symbol == "" || !validSpotQuoteBudget(q.Get("maxSpend")) {
+			writeError(w, http.StatusBadRequest, "symbol and a positive quote budget are required")
+			return
+		}
+		result, err = s.Engine.SpotBudgetBuyQuote(r.Context(), account, symbol, q.Get("maxSpend"))
+		if missingSpotBudgetEndpoint(err) || (err == nil && result.Mode != "budget") {
+			writeErrorCode(w, http.StatusServiceUnavailable, "spot_budget_unavailable", "Spot budget quotes are unavailable")
+			return
+		}
+	case "":
+		result, err = s.Engine.SpotBuyQuote(r.Context(), account, q.Get("symbol"), q.Get("maxSpend"), q.Get("slippageBps"))
+	default:
+		writeError(w, http.StatusBadRequest, "unsupported Spot quote mode")
+		return
+	}
 	if err != nil {
 		s.tradeError(w, err)
 		return

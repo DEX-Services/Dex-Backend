@@ -33,12 +33,14 @@ type TradeOrder struct {
 	ClientOrderID string `json:"clientOrderId,omitempty"`
 	// Budget is the maximum BI2XUSD to spend, including the opening fee.
 	// Futures market orders only; the engine validates it.
-	Budget       string `json:"budget,omitempty"`
-	SpotMaxPrice string `json:"spotMaxPrice,omitempty"`
-	SpotMaxSpend string `json:"spotMaxSpend,omitempty"`
+	Budget          string `json:"budget,omitempty"`
+	SpotMaxPrice    string `json:"spotMaxPrice,omitempty"`
+	SpotMaxSpend    string `json:"spotMaxSpend,omitempty"`
+	SpotQuoteBudget string `json:"spotQuoteBudget,omitempty"`
 }
 
 type SpotBuyQuoteResponse struct {
+	Mode       string `json:"mode,omitempty"`
 	BestAsk    string `json:"bestAsk"`
 	MaxPrice   string `json:"maxPrice"`
 	MaxSpend   string `json:"maxSpend"`
@@ -54,6 +56,16 @@ func (c *Client) SpotBuyQuote(ctx context.Context, account, symbol, spend, bps s
 		"account": {account}, "symbol": {symbol}, "maxSpend": {spend}, "slippageBps": {bps},
 	}, &result)
 	return result, err
+}
+
+// SpotBudgetBuyQuote is deliberately versioned separately. An old engine must
+// fail closed rather than return a quote for the fixed-quantity market flow.
+func (c *Client) SpotBudgetBuyQuote(ctx context.Context, account, symbol, spend string) (SpotBuyQuoteResponse, error) {
+	var out SpotBuyQuoteResponse
+	err := c.tradeCall(ctx, http.MethodGet, "/spot-budget-buy-quote", url.Values{
+		"account": {account}, "symbol": {symbol}, "maxSpend": {spend},
+	}, &out)
+	return out, err
 }
 
 type SpotFeeResponse struct {
@@ -102,6 +114,12 @@ type AttachedOrderResponse struct {
 // implementation that submitted the entry and each leg as independent,
 // unlinked /order calls with no OCO or resize guarantees.
 func (c *Client) SubmitAttachedOrder(ctx context.Context, attached AttachedOrder) (AttachedOrderResponse, error) {
+	if attached.Parent.SpotQuoteBudget != "" ||
+		(attached.TakeProfit != nil && attached.TakeProfit.SpotQuoteBudget != "") ||
+		(attached.StopLoss != nil && attached.StopLoss.SpotQuoteBudget != "") {
+		return AttachedOrderResponse{}, fmt.Errorf("Spot quote budgets are not supported on attached orders")
+	}
+
 	q := url.Values{}
 	q.Set("account", attached.Parent.AccountID)
 	q.Set("symbol", attached.Parent.Symbol)
@@ -243,6 +261,20 @@ type BalanceResponse struct {
 // SubmitOrder forwards an account-scoped order using the internal service
 // credential. The account is supplied by the calling gateway, not the user.
 func (c *Client) SubmitOrder(ctx context.Context, order TradeOrder) (OrderResponse, error) {
+	if order.SpotQuoteBudget != "" {
+		// Never pass a budget order to /order: older engines don't know the
+		// budget field and may treat them as ordinary quantity orders.
+		var out OrderResponse
+		err := c.tradeCall(ctx, http.MethodPost, "/spot-budget-buy", url.Values{
+			"account": {order.AccountID}, "symbol": {order.Symbol},
+			"spotQuoteBudget": {order.SpotQuoteBudget}, "clientOrderId": {order.ClientOrderID},
+		}, &out)
+		if err == nil && (out.OrderID == "" || out.Status == "") {
+			err = fmt.Errorf("incomplete budget order response")
+		}
+		return out, err
+	}
+
 	q := url.Values{}
 	q.Set("account", order.AccountID)
 	q.Set("symbol", order.Symbol)
