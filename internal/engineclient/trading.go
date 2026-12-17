@@ -33,7 +33,27 @@ type TradeOrder struct {
 	ClientOrderID string `json:"clientOrderId,omitempty"`
 	// Budget is the maximum BI2XUSD to spend, including the opening fee.
 	// Futures market orders only; the engine validates it.
-	Budget string `json:"budget,omitempty"`
+	Budget       string `json:"budget,omitempty"`
+	SpotMaxPrice string `json:"spotMaxPrice,omitempty"`
+	SpotMaxSpend string `json:"spotMaxSpend,omitempty"`
+}
+
+type SpotBuyQuoteResponse struct {
+	BestAsk    string `json:"bestAsk"`
+	MaxPrice   string `json:"maxPrice"`
+	MaxSpend   string `json:"maxSpend"`
+	Qty        string `json:"qty"`
+	OrderValue string `json:"orderValue"`
+	Fee        string `json:"fee"`
+	Reserved   string `json:"reserved"`
+}
+
+func (c *Client) SpotBuyQuote(ctx context.Context, account, symbol, spend, bps string) (SpotBuyQuoteResponse, error) {
+	var result SpotBuyQuoteResponse
+	err := c.tradeCall(ctx, http.MethodGet, "/spot-buy-quote", url.Values{
+		"account": {account}, "symbol": {symbol}, "maxSpend": {spend}, "slippageBps": {bps},
+	}, &result)
+	return result, err
 }
 
 type SpotFeeResponse struct {
@@ -91,6 +111,8 @@ func (c *Client) SubmitAttachedOrder(ctx context.Context, attached AttachedOrder
 	q.Set("price", attached.Parent.Price)
 	q.Set("qty", attached.Parent.Qty)
 	setOptional(q, "stopPrice", attached.Parent.StopPrice)
+	setOptional(q, "spotMaxPrice", attached.Parent.SpotMaxPrice)
+	setOptional(q, "spotMaxSpend", attached.Parent.SpotMaxSpend)
 	if attached.Parent.ReduceOnly {
 		q.Set("reduceOnly", "true")
 	}
@@ -245,6 +267,8 @@ func (c *Client) SubmitOrder(ctx context.Context, order TradeOrder) (OrderRespon
 	setOptional(q, "expiry", order.Expiry)
 	setOptional(q, "clientOrderId", order.ClientOrderID)
 	setOptional(q, "budget", order.Budget)
+	setOptional(q, "spotMaxPrice", order.SpotMaxPrice)
+	setOptional(q, "spotMaxSpend", order.SpotMaxSpend)
 
 	var out OrderResponse
 	err := c.tradeCall(ctx, http.MethodPost, "/order", q, &out)

@@ -178,7 +178,9 @@ type tradeOrderRequest struct {
 	// and reused on every retry. Absent means a legacy unprotected order.
 	ClientOrderID string `json:"clientOrderId,omitempty"`
 	// Budget is the maximum BI2XUSD to spend, including the opening fee.
-	Budget string `json:"budget,omitempty"`
+	Budget       string `json:"budget,omitempty"`
+	SpotMaxPrice string `json:"spotMaxPrice,omitempty"`
+	SpotMaxSpend string `json:"spotMaxSpend,omitempty"`
 }
 
 // maxClientOrderIDLen bounds caller-supplied IDs so a client cannot store
@@ -264,6 +266,7 @@ func (s *TradeServer) Order(w http.ResponseWriter, r *http.Request) {
 		ReduceOnly: req.ReduceOnly, SlippageBps: req.SlippageBps, Leverage: req.Leverage,
 		MarginMode: req.MarginMode, OptionType: req.OptionType, Strike: req.Strike, Expiry: req.Expiry,
 		ClientOrderID: req.ClientOrderID, Budget: req.Budget,
+		SpotMaxPrice: req.SpotMaxPrice, SpotMaxSpend: req.SpotMaxSpend,
 	})
 	if err != nil {
 		if errors.Is(err, errAccountSlotBusy) {
@@ -610,7 +613,7 @@ func (s *TradeServer) AttachedOrder(w http.ResponseWriter, r *http.Request) {
 		if in == nil {
 			return nil
 		}
-		return &engineclient.TradeOrder{AccountID: accountID, Symbol: strings.TrimSpace(in.Symbol), Market: strings.ToUpper(in.Market), Side: strings.ToUpper(in.Side), Type: strings.ToUpper(in.Type), Price: in.Price, Qty: in.Qty, StopPrice: in.StopPrice, ReduceOnly: in.ReduceOnly, SlippageBps: in.SlippageBps, Leverage: in.Leverage, MarginMode: in.MarginMode}
+		return &engineclient.TradeOrder{AccountID: accountID, Symbol: strings.TrimSpace(in.Symbol), Market: strings.ToUpper(in.Market), Side: strings.ToUpper(in.Side), Type: strings.ToUpper(in.Type), Price: in.Price, Qty: in.Qty, StopPrice: in.StopPrice, ReduceOnly: in.ReduceOnly, SlippageBps: in.SlippageBps, Leverage: in.Leverage, MarginMode: in.MarginMode, SpotMaxPrice: in.SpotMaxPrice, SpotMaxSpend: in.SpotMaxSpend}
 	}
 	parent := toOrder(&req.Parent)
 	if parent == nil || parent.Symbol == "" || parent.Qty == "" {
@@ -733,6 +736,30 @@ func (s *TradeServer) Fills(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, response)
+}
+
+// SpotBuyQuote asks for an executable price and exact affordable quantity for
+// the session's fee schedule. It is read-only and never submits an order.
+func (s *TradeServer) SpotBuyQuote(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	account, ok := s.claims(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	result, err := s.Engine.SpotBuyQuote(r.Context(), account, q.Get("symbol"), q.Get("maxSpend"), q.Get("slippageBps"))
+	if err != nil {
+		s.tradeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		engineclient.SpotBuyQuoteResponse
+		AccountID string `json:"accountId"`
+	}{SpotBuyQuoteResponse: result, AccountID: account})
 }
 
 // SpotFees returns the engine's effective quote for this session only.
