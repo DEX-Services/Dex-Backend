@@ -314,6 +314,18 @@ func (c *Client) CancelOrder(ctx context.Context, accountID, symbol, market, ord
 	return out, err
 }
 
+// AmendOrder forwards a conditional edit of one existing order. The response
+// is a complete, owner-scoped open-order snapshot from the engine.
+func (c *Client) AmendOrder(ctx context.Context, accountID, symbol, market, orderID, version, price, remaining string) (json.RawMessage, error) {
+	q := url.Values{
+		"account": {accountID}, "symbol": {symbol}, "market": {market}, "order_id": {orderID},
+		"version": {version}, "price": {price}, "remaining": {remaining},
+	}
+	var out json.RawMessage
+	err := c.tradeCall(ctx, http.MethodPost, "/amend", q, &out)
+	return out, err
+}
+
 func (c *Client) Orders(ctx context.Context, accountID string) (OrdersResponse, error) {
 	var out OrdersResponse
 	err := c.tradeCall(ctx, http.MethodGet, "/orders", url.Values{"account": {accountID}}, &out)
