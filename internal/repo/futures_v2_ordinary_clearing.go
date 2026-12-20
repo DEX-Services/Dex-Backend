@@ -58,6 +58,11 @@ BEGIN
  RETURN NEW;
 END $f$;
 DO $body$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='public.futures_v2_ordinary_clearing'::regclass
+   AND conname='f2_ordinary_clearing_prefund_ceiling') THEN
+  ALTER TABLE public.futures_v2_ordinary_clearing ADD CONSTRAINT f2_ordinary_clearing_prefund_ceiling
+   CHECK(remaining_raw<=initial_raw) NOT VALID;
+ END IF;
  IF NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='public.futures_v2_evidence'::regclass AND tgname='f2_ordinary_clearing_reference') THEN
   CREATE TRIGGER f2_ordinary_clearing_reference BEFORE INSERT ON public.futures_v2_evidence
   FOR EACH ROW EXECUTE FUNCTION public.f2_ordinary_clearing_reference_guard();
@@ -166,23 +171,28 @@ func (s *FuturesV2Store) applyOrdinaryClearing(ctx context.Context, tx pgx.Tx, c
 		return w.ErrInvalid
 	}
 	var owner, source string
-	var held, ver int64
+	var held, ver, initial int64
 	var acceptSurplus bool
-	e := tx.QueryRow(ctx, `SELECT user_id,source_ref,remaining_raw,version,accept_surplus FROM futures_v2_ordinary_clearing
-	  WHERE symbol=$1 FOR UPDATE`, c.Symbol).Scan(&owner, &source, &held, &ver, &acceptSurplus)
+	e := tx.QueryRow(ctx, `SELECT user_id,source_ref,remaining_raw,version,accept_surplus,initial_raw FROM futures_v2_ordinary_clearing
+	  WHERE symbol=$1 FOR UPDATE`, c.Symbol).Scan(&owner, &source, &held, &ver, &acceptSurplus, &initial)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return w.ErrUnfunded
 	}
 	if e != nil {
 		return e
 	}
-	if owner == buy.owner || owner == sell.owner || !s.allowed[owner] || ver < 1 || ver == math.MaxInt64 {
+	if owner == buy.owner || owner == sell.owner || !s.allowed[owner] || ver < 1 || ver == math.MaxInt64 || initial <= 0 || held < 0 || held > initial {
 		return w.ErrConflict
 	}
 	if net > held {
 		return w.ErrUnfunded
 	}
-	if net < 0 && (!acceptSurplus || held > math.MaxInt64+net) {
+	// Repay only proven outstanding principal.  This transaction balances
+	// by moving the entire realized surplus; a proportional sweep, uncapped
+	// collection or silent burn would misstate custody.  Until a distinct
+	// surplus destination or net settlement is authorized, reject an excess
+	// as one atomic settlement rather than consuming even the eligible part.
+	if net < 0 && (!acceptSurplus || -net > initial-held) {
 		return w.ErrUnfunded
 	}
 	var physical bool
