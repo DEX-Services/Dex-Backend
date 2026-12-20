@@ -384,6 +384,13 @@ func TestFuturesV2NativeOrdinaryClearingSurplusLiabilityAllMarkets(t *testing.T)
 		f.assertOrdinarySurplus(symbol, 10*rawUSD)
 		f.balance(f.users[i+4], 5_010*rawUSD, 50*rawUSD)
 		f.assertOrdinaryPosting(excess, 30*rawUSD, 20*rawUSD, 10*rawUSD)
+		admin, err := f.s.OrdinaryClearingAdminSnapshots(f.ctx, []string{symbol, "NOT-CONFIGURED"})
+		f2Assert.NoError(t, err)
+		f2Assert.Equal(t, 2, len(admin))
+		f2Assert.Equal(t, OrdinaryClearingAdminSnapshot{Symbol: symbol, Configured: true,
+			InitialRaw: 40 * rawUSD, RemainingRaw: 40 * rawUSD, SurplusRaw: 10 * rawUSD, TotalAdvancedRaw: "20000000", TotalRepaidRaw: "20000000",
+			LastActivityAt: admin[0].LastActivityAt}, admin[0])
+		f2Assert.True(t, admin[0].LastActivityAt != nil && !admin[1].Configured && admin[1].LastActivityAt == nil)
 
 		// This is never unallocated wallet money. Legacy release of even
 		// one atom and recovery with unbacked custody must not be possible.
@@ -512,9 +519,9 @@ func TestFuturesV2NativeOrdinaryClearingSurplusMigrationPreservesLegacyDebt(t *t
 
 	// Simulate a prior on-disk isolated table that already holds an
 	// advance/receipt, but does not know the additive liability columns.
-	_, err := f.p.Exec(f.ctx, `ALTER TABLE public.futures_v2_ordinary_clearing DROP COLUMN hold_excess_liability,DROP COLUMN surplus_raw`)
+	_, err := f.p.Exec(f.ctx, `ALTER TABLE public.futures_v2_ordinary_clearing DROP COLUMN hold_excess_liability,DROP COLUMN surplus_raw,DROP COLUMN allocated_at`)
 	f2Assert.NoError(t, err)
-	_, err = f.p.Exec(f.ctx, `ALTER TABLE public.futures_v2_ordinary_clearing_postings DROP COLUMN surplus_delta_raw`)
+	_, err = f.p.Exec(f.ctx, `ALTER TABLE public.futures_v2_ordinary_clearing_postings DROP COLUMN surplus_delta_raw,DROP COLUMN committed_at`)
 	f2Assert.NoError(t, err)
 	f2Assert.NoError(t, InstallFuturesV2LabSchema(f.ctx, f.p))
 
@@ -525,6 +532,10 @@ func TestFuturesV2NativeOrdinaryClearingSurplusMigrationPreservesLegacyDebt(t *t
 	f.assertOrdinaryPocket(v2TestSymbol, 20*rawUSD, 2)
 	f.assertOrdinarySurplus(v2TestSymbol, 0)
 	f.balance(f.users[4], 30*rawUSD, 20*rawUSD)
+	legacyAdmin, err := f.s.OrdinaryClearingAdminSnapshots(f.ctx, []string{v2TestSymbol})
+	f2Assert.NoError(t, err)
+	f2Assert.True(t, legacyAdmin[0].LastActivityAt == nil)
+	f2Assert.Equal(t, "20000000", legacyAdmin[0].TotalAdvancedRaw)
 	snap, err := f.s.LoadBookRecovery(f.ctx, v2TestSymbol)
 	f2Assert.NoError(t, err)
 	f2Assert.NoError(t, f.s.CheckBookRecoveryWatermark(f.ctx, v2TestSymbol, snap.Watermark))

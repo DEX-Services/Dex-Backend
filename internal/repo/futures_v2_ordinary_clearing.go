@@ -32,9 +32,11 @@ CREATE TABLE IF NOT EXISTS public.futures_v2_ordinary_clearing_postings (
 -- in their original policy/accounting mode. Activation is never a migration.
 ALTER TABLE public.futures_v2_ordinary_clearing
  ADD COLUMN IF NOT EXISTS hold_excess_liability boolean NOT NULL DEFAULT false,
- ADD COLUMN IF NOT EXISTS surplus_raw bigint NOT NULL DEFAULT 0;
+ ADD COLUMN IF NOT EXISTS surplus_raw bigint NOT NULL DEFAULT 0,
+ ADD COLUMN IF NOT EXISTS allocated_at timestamptz;
 ALTER TABLE public.futures_v2_ordinary_clearing_postings
- ADD COLUMN IF NOT EXISTS surplus_delta_raw bigint NOT NULL DEFAULT 0;
+ ADD COLUMN IF NOT EXISTS surplus_delta_raw bigint NOT NULL DEFAULT 0,
+ ADD COLUMN IF NOT EXISTS committed_at timestamptz;
 
 CREATE OR REPLACE FUNCTION public.f2_ordinary_clearing_progress() RETURNS trigger
 LANGUAGE plpgsql SET search_path=pg_catalog,public AS $f$
@@ -49,8 +51,8 @@ BEGIN
  END IF;
  SELECT delta_raw::numeric,surplus_delta_raw::numeric INTO posted,liability_delta
  FROM public.futures_v2_ordinary_clearing_postings WHERE symbol=NEW.symbol AND version=NEW.version;
- IF NOT FOUND OR ROW(NEW.symbol,NEW.user_id,NEW.source_ref,NEW.initial_raw,NEW.accept_surplus,NEW.hold_excess_liability)
-   IS DISTINCT FROM ROW(OLD.symbol,OLD.user_id,OLD.source_ref,OLD.initial_raw,OLD.accept_surplus,OLD.hold_excess_liability)
+ IF NOT FOUND OR ROW(NEW.symbol,NEW.user_id,NEW.source_ref,NEW.initial_raw,NEW.accept_surplus,NEW.hold_excess_liability,NEW.allocated_at)
+   IS DISTINCT FROM ROW(OLD.symbol,OLD.user_id,OLD.source_ref,OLD.initial_raw,OLD.accept_surplus,OLD.hold_excess_liability,OLD.allocated_at)
    OR NEW.version<>OLD.version+1
    OR liability_delta<>NEW.surplus_raw::numeric-OLD.surplus_raw::numeric
    OR posted-liability_delta<>NEW.remaining_raw::numeric-OLD.remaining_raw::numeric
@@ -157,8 +159,8 @@ func (s *FuturesV2Store) allocateOrdinaryClearing(ctx context.Context, symbol, o
 		if ready.RowsAffected() != 1 {
 			return w.ErrUnfunded
 		}
-		_, e = tx.Exec(ctx, `INSERT INTO futures_v2_ordinary_clearing(symbol,user_id,source_ref,initial_raw,remaining_raw,accept_surplus,hold_excess_liability,version)
-		 VALUES($1,$2,$3,$4,$4,$5,$6,1)`, symbol, owner, reference, amountRaw, acceptSurplus, holdExcess)
+		_, e = tx.Exec(ctx, `INSERT INTO futures_v2_ordinary_clearing(symbol,user_id,source_ref,initial_raw,remaining_raw,accept_surplus,hold_excess_liability,version,allocated_at)
+		 VALUES($1,$2,$3,$4,$4,$5,$6,1,clock_timestamp())`, symbol, owner, reference, amountRaw, acceptSurplus, holdExcess)
 		return e
 	})
 }
@@ -260,8 +262,8 @@ func (s *FuturesV2Store) applyOrdinaryClearing(ctx context.Context, tx pgx.Tx, c
 	if e = s.wallet(ctx, tx, owner, -net, -net, "ordinary-clearing-pnl", source); e != nil {
 		return e
 	}
-	if _, e = tx.Exec(ctx, `INSERT INTO futures_v2_ordinary_clearing_postings(effect_id,symbol,version,delta_raw,surplus_delta_raw)
-		VALUES($1,$2,$3,$4,$5)`, c.EffectID, c.Symbol, ver+1, -net, surplusDelta); e != nil {
+	if _, e = tx.Exec(ctx, `INSERT INTO futures_v2_ordinary_clearing_postings(effect_id,symbol,version,delta_raw,surplus_delta_raw,committed_at)
+		VALUES($1,$2,$3,$4,$5,clock_timestamp())`, c.EffectID, c.Symbol, ver+1, -net, surplusDelta); e != nil {
 		return e
 	}
 	_, e = tx.Exec(ctx, `UPDATE futures_v2_ordinary_clearing SET remaining_raw=$2,surplus_raw=$3,version=$4 WHERE symbol=$1`,

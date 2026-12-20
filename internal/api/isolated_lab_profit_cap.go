@@ -135,27 +135,8 @@ func registerIsolatedLabCapRoute(mux *http.ServeMux, session *Server, roles Isol
 			writeError(w, http.StatusForbidden, "origin required")
 			return
 		}
-		if len(r.Header.Values("Authorization")) != 1 || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") ||
-			len(r.Header.Values("Cookie")) != 0 {
-			writeError(w, http.StatusUnauthorized, "bearer admin session required")
-			return
-		}
-		claims, ok := session.authenticate(r)
-		if !ok || claims.ExpiresAt == nil {
-			writeError(w, http.StatusUnauthorized, "invalid admin session")
-			return
-		}
-		if claims.UserID != adminLoginID || claims.WalletAddress != "admin" {
-			writeError(w, http.StatusForbidden, "not authorized")
-			return
-		}
-		profile, err := roles.Profile(r.Context(), claims.UserID)
-		if err != nil {
-			writeError(w, http.StatusServiceUnavailable, "lab admin access unavailable")
-			return
-		}
-		if profile.LoginID != claims.UserID || profile.Role != "Super Admin" {
-			writeError(w, http.StatusForbidden, "not authorized")
+		actor, ok := authenticateIsolatedLabSuperAdmin(w, r, session, roles)
+		if !ok {
 			return
 		}
 		var body []byte
@@ -175,9 +156,39 @@ func registerIsolatedLabCapRoute(mux *http.ServeMux, session *Server, roles Isol
 			}
 			body = buf
 		}
-		serve(w, r, claims.UserID, body)
+		serve(w, r, actor, body)
 	})
 	return nil
+}
+
+// authenticateIsolatedLabSuperAdmin requires a current verified admin role,
+// not just a JWT with an administrator-like address. Lab admin routes never
+// accept cookie credentials.
+func authenticateIsolatedLabSuperAdmin(w http.ResponseWriter, r *http.Request, session *Server, roles IsolatedLabAdminProfileLookup) (string, bool) {
+	if len(r.Header.Values("Authorization")) != 1 || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") ||
+		len(r.Header.Values("Cookie")) != 0 {
+		writeError(w, http.StatusUnauthorized, "bearer admin session required")
+		return "", false
+	}
+	claims, ok := session.authenticate(r)
+	if !ok || claims.ExpiresAt == nil {
+		writeError(w, http.StatusUnauthorized, "invalid admin session")
+		return "", false
+	}
+	if claims.UserID != adminLoginID || claims.WalletAddress != "admin" {
+		writeError(w, http.StatusForbidden, "not authorized")
+		return "", false
+	}
+	profile, err := roles.Profile(r.Context(), claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "lab admin access unavailable")
+		return "", false
+	}
+	if profile.LoginID != claims.UserID || profile.Role != "Super Admin" {
+		writeError(w, http.StatusForbidden, "not authorized")
+		return "", false
+	}
+	return claims.UserID, true
 }
 
 func localLabOrigin(origin string) bool {
