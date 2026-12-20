@@ -1,6 +1,6 @@
 # Ordinary Futures clearing admin: standard read candidate
 
-This is an opt-in GET only. The standard binary never registers Treasury POST or installs a V2 schema. A disabled route returns 404 and doesn't construct a read connection; an unauthorized, malformed, unhealthy or unverified source is rejected. No funding, settlement or prod schema is created by this path.
+This snapshot is an opt-in GET only and never installs a V2 schema. The independently configured standard Treasury action is a separate default-off route; it is not part of this GET. A disabled route returns 404 and doesn't construct a read connection; an unauthorized, malformed, unhealthy or unverified source is rejected. No funding, settlement or prod schema is created by this path.
 
 Configuration (operator review required, none set by this source):
 - FUTURES_V2_ORDINARY_CLEARING_ADMIN_READ_ENABLED: literal true after independent approval.
@@ -22,4 +22,4 @@ Manually provision (separate reviewed authority work) the non-updatable security
 
 Missing, duplicate, mismatched, non-canonical, malformed or unhealthy data fails closed; it is not substituted with zero. Do not expose authority identities, customer/custodian details, credentials or internal funding refs. The one test suite uses only a disposable loopback TLS fixture and a synthetic authority view; it proves reader behavior, not approved live authority, capital, data freshness, engine readiness or deployment.
 
-Verification: `sh internal/repo/testdata/run-standard-ordinary-admin-native.sh` uses a fresh local test-only PG cluster, synthetic role/browser and exact native amounts. No repository service settings are consumed. Roll back by disabling admin read/frontend flags or revoking the reader SELECT; no money is moved. Treasury POST stays isolated and standard write/activation remains a separately approved implementation.
+Verification: `sh internal/repo/testdata/run-standard-ordinary-admin-native.sh` uses a fresh local test-only PG cluster, synthetic role/browser and exact native amounts. No repository service settings are consumed. Roll back by disabling admin read/frontend flags or revoking the reader SELECT; no money is moved. The separate [Treasury admin action](FUTURES_V2_TREASURY_FIRST_ALLOCATION.md) must use its own verified authority, scope and approval. Activating V2 trading remains a separately approved implementation.

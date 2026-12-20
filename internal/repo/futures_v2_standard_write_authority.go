@@ -13,8 +13,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// No standard server route registers these adapters. The wallet authority
-// provisions its own functions, release grants, canonical custody and audit;
+// These adapters need explicit server or private listener registration. The wallet
+// authority provisions its own functions, release grants, canonical custody and audit;
 // this client neither bootstraps a procedure nor uses the lab wallet store.
 const (
 	standardWriteSchema    = "bitdx_v2_authority"
@@ -127,7 +127,7 @@ func (s *standardV2AuthorityClient) begin(ctx context.Context, mode pgx.TxAccess
 	    AND (has_table_privilege(r.oid,t.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER') OR
 	         has_any_column_privilege(r.oid,t.oid,'INSERT,UPDATE') OR
 	         (NOT (ts.nspname=$2 AND t.relkind='v' AND (t.relname='write_grants_v1' OR
-	            ($5='ordinary-treasury' AND t.relname='ordinary_treasury_receipts_v1') OR
+	            ($5='ordinary-treasury' AND t.relname IN ('ordinary_treasury_receipts_v1','ordinary_treasury_capabilities_v1')) OR
 	            ($5='settlement' AND t.relname IN ('settlement_writer_fences_v2','settlement_effect_receipts_v2')))) AND
 	          has_any_column_privilege(r.oid,t.oid,'SELECT'))))
 	FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace

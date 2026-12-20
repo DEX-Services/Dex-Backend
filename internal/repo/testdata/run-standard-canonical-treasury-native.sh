@@ -93,6 +93,18 @@ export DEX_CANONICAL_TREASURY_TEST_DSN="host=127.0.0.1 port=$port dbname=$dbname
 export DEX_CANONICAL_TREASURY_OWNER_DSN="host=$work port=$port dbname=$dbname user=bitdx_fixture_owner sslmode=disable"
 export DEX_CANONICAL_TREASURY_TEST_DIR="$work"
 export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off
-BITDX_NATIVE_CANONICAL_TREASURY=initial go test -race -count=1 ./internal/repo -run '^TestNativeCanonicalTreasuryFirstAllocation$' -v
-"$pg/pg_ctl" -D "$work/data" -m fast -w restart >/dev/null
-BITDX_NATIVE_CANONICAL_TREASURY=reopen go test -race -count=1 ./internal/repo -run '^TestNativeCanonicalTreasuryFirstAllocation$' -v
+if [ "${BITDX_NATIVE_STANDARD_TREASURY_HTTP:-0}" = 1 ]; then
+ psql -f internal/repo/sql/futures_v2_ordinary_treasury_capabilities_v1.sql
+ psql <<'SQL'
+GRANT SELECT ON bitdx_v2_authority.ordinary_treasury_capabilities_v1 TO bitdx_futures_v2_treasury_caller;
+CREATE TABLE public.admin_profiles(login_id text PRIMARY KEY,name text NOT NULL,email text NOT NULL,phone text NOT NULL,
+ role text NOT NULL,updated_at timestamptz NOT NULL DEFAULT now());
+INSERT INTO public.admin_profiles(login_id,name,email,phone,role)
+ VALUES('admin','native fixture only','unused@fixture.invalid','','Super Admin');
+SQL
+ BITDX_NATIVE_STANDARD_TREASURY_HTTP=1 go test -race -count=1 ./internal/api -run '^TestNativeStandardTreasuryAdminRoute$' -v
+else
+ BITDX_NATIVE_CANONICAL_TREASURY=initial go test -race -count=1 ./internal/repo -run '^TestNativeCanonicalTreasuryFirstAllocation$' -v
+ "$pg/pg_ctl" -D "$work/data" -m fast -w restart >/dev/null
+ BITDX_NATIVE_CANONICAL_TREASURY=reopen go test -race -count=1 ./internal/repo -run '^TestNativeCanonicalTreasuryFirstAllocation$' -v
+fi

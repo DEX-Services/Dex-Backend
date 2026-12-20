@@ -30,8 +30,8 @@ func StandardOrdinaryClearingAdminOrigin(origin string) bool {
 }
 
 // RegisterStandardOrdinaryClearingAdmin registers only read capability. The
-// handler is inert when disabled. The standard mux never registers the
-// separate isolated Treasury allocation action.
+// handler is inert when disabled. The separately configured standard Treasury
+// action does not alter this snapshot route.
 func RegisterStandardOrdinaryClearingAdmin(mux *http.ServeMux, admin *AdminServer, cfg StandardOrdinaryClearingAdminConfig) error {
 	if mux == nil || admin == nil {
 		return errors.New("invalid ordinary clearing admin server")

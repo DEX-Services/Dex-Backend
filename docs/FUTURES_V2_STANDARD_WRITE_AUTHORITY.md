@@ -1,6 +1,6 @@
-# Standard Futures V2 write authority interface (candidate, not registered)
+# Standard Futures V2 write authority interface (gated candidates)
 
-Normal builds contain injected Treasury and settlement adapters plus a separate read-only settlement release check. None installs an authority on boot, opens by default, activates a market, or uses the disposable-lab datastore. A separately assembled private authenticated endpoint can inject the settlement adapter after verification; standard startup does not mount it or a Treasury write route. This is not authorization to provision live money or restart production.
+Normal builds contain the Treasury and settlement adapters plus separate read-only release checks. None installs an authority on boot, opens by default, activates a market, or uses the disposable-lab datastore. The standard browser Admin Treasury route is separately registered default-off and accepts no writes until it can verify the explicitly configured wallet-authority role and scoped release. The separately assembled private TLS listener uses the settlement adapter. The standard read-only clearing view cannot allocate money. The candidate SQL and route are not authorization to provision real funds, enable trading or restart production.
 
 ## Operator evidence required before a separate live wiring/release
 

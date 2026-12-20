@@ -17,6 +17,12 @@ func CORS(origins string, next http.Handler) http.Handler {
 		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The Treasury money route owns strictly scoped CORS and preflight;
+		// never add ambient credential permission around it.
+		if r.URL.Path == StandardOrdinaryClearingTreasuryPath {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if origin := r.Header.Get("Origin"); allowed[origin] {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")

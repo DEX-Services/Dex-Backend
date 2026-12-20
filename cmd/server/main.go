@@ -274,6 +274,36 @@ func main() {
 		slog.Warn("standard ordinary clearing admin read registration unavailable")
 	}
 
+	treasuryMaxRaw, maxOK := api.ParseStandardOrdinaryTreasuryLimit(os.Getenv("FUTURES_V2_ORDINARY_TREASURY_ADMIN_MAX_AMOUNT"))
+	treasuryAdmin := api.StandardOrdinaryTreasuryAdminConfig{
+		Enabled:                       os.Getenv("FUTURES_V2_ORDINARY_TREASURY_ADMIN_ENABLED") == "true",
+		SymbolsCSV:                    os.Getenv("FUTURES_V2_ORDINARY_TREASURY_ADMIN_SYMBOLS"),
+		Origin:                        os.Getenv("FUTURES_V2_ORDINARY_TREASURY_ADMIN_ORIGIN"),
+		TLSProxyIP:                    os.Getenv("FUTURES_V2_ORDINARY_TREASURY_ADMIN_TLS_PROXY_IP"),
+		TLSProxyHeaderRewriteVerified: os.Getenv("FUTURES_V2_ORDINARY_TREASURY_ADMIN_TLS_PROXY_REWRITE_VERIFIED") == "true",
+		OperatorMaxRaw:                treasuryMaxRaw,
+	}
+	if treasuryAdmin.Enabled && maxOK && api.StandardOrdinaryClearingAdminOrigin(treasuryAdmin.Origin) {
+		epoch, epochErr := strconv.ParseInt(os.Getenv("FUTURES_V2_ORDINARY_TREASURY_ADMIN_RELEASE_EPOCH"), 10, 64)
+		if epochErr == nil && epoch > 0 {
+			a, err := repo.NewStandardOrdinaryTreasuryAuthority(ctx,
+				os.Getenv("FUTURES_V2_ORDINARY_TREASURY_ADMIN_DSN"), repo.StandardV2WriteScope{
+					ReleaseRef: os.Getenv("FUTURES_V2_ORDINARY_TREASURY_ADMIN_RELEASE_REF"),
+					Epoch:      epoch, SymbolsCSV: treasuryAdmin.SymbolsCSV,
+				})
+			if err == nil {
+				treasuryAdmin.Authority = a
+				defer a.Close()
+			}
+		}
+		if treasuryAdmin.Authority == nil {
+			slog.Warn("standard ordinary Treasury admin authority unavailable")
+		}
+	}
+	if err := api.RegisterStandardOrdinaryTreasuryAdmin(mux, adminSrv, treasuryAdmin); err != nil {
+		slog.Warn("standard ordinary Treasury admin registration unavailable")
+	}
+
 	mux.HandleFunc("/admin/profile", adminSrv.Profile)
 	mux.HandleFunc("/admin/p2p/appeals", adminSrv.P2PAppeals)
 	mux.HandleFunc("/admin/p2p/prices", adminSrv.P2PPrices)
