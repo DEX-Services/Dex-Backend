@@ -54,6 +54,12 @@ type ownedAuthorityConfig struct {
 	DatabaseDSNFile string `json:"databaseDSNFile"`
 }
 
+type publicationConfig struct {
+	Enabled         bool                             `json:"enabled"`
+	DatabaseDSNFile string                           `json:"databaseDSNFile"`
+	Grants          []api.StandardV2PublicationGrant `json:"grants"`
+}
+
 type config struct {
 	Version         int                   `json:"version"`
 	Enabled         bool                  `json:"enabled"`
@@ -68,6 +74,7 @@ type config struct {
 	Grants          []grantConfig         `json:"grants"`
 	Recovery        *recoveryConfig       `json:"recovery,omitempty"`
 	OwnedAuthority  *ownedAuthorityConfig `json:"ownedAuthority,omitempty"`
+	Publication     *publicationConfig    `json:"publication,omitempty"`
 }
 
 func main() {
@@ -119,6 +126,17 @@ func run(ctx context.Context, args []string, status io.Writer) error {
 		defer client.Close()
 		mux := http.NewServeMux()
 		mux.Handle(api.StandardFuturesV2OwnedPath, endpoint)
+		mux.Handle("/", handler)
+		handler = mux
+	}
+	if cfg.Publication != nil && cfg.Publication.Enabled {
+		client, endpoint, err := preparePublication(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		mux := http.NewServeMux()
+		mux.Handle(api.StandardFuturesV2PublicationPath, endpoint)
 		mux.Handle("/", handler)
 		handler = mux
 	}
@@ -247,6 +265,13 @@ func prepare(ctx context.Context, cfg config) (*repo.StandardV2SettlementRelease
 		clientURIs[g.ClientURI] = true
 		grants = append(grants, api.StandardV2SettlementEndpointGrant(g))
 	}
+	peers, ok := publicationPeers(cfg, names, clientURIs, ref, epoch)
+	if !ok {
+		return nil, nil, nil, invalid
+	}
+	for uri := range peers {
+		clientURIs[uri] = true
+	}
 	sort.Strings(names)
 	tc, err := serverTLS(cfg, clientURIs)
 	if err != nil {
@@ -276,6 +301,54 @@ func prepare(ctx context.Context, cfg config) (*repo.StandardV2SettlementRelease
 		}
 	}
 	return a, handler, tc, nil
+}
+
+func publicationPeers(cfg config, markets []string, matcherURIs map[string]bool, release string, epoch int64) (map[string]bool, bool) {
+	if cfg.Publication == nil || !cfg.Publication.Enabled {
+		return nil, true
+	}
+	if len(cfg.Publication.Grants) < 1 || len(cfg.Publication.Grants) > len(markets) {
+		return nil, false
+	}
+	publisherURIs, publisherMarkets := map[string]bool{}, map[string]bool{}
+	for _, g := range cfg.Publication.Grants {
+		if g.ReleaseRef != release || g.ReleaseEpoch != epoch || !serviceURI(g.ClientURI) ||
+			g.ClientURI == cfg.ServerURI || matcherURIs[g.ClientURI] ||
+			!slices.Contains(markets, g.Contract) || publisherMarkets[g.Contract] {
+			return nil, false
+		}
+		publisherURIs[g.ClientURI], publisherMarkets[g.Contract] = true, true
+	}
+	return publisherURIs, true
+}
+
+func preparePublication(ctx context.Context, cfg config) (*repo.StandardV2PublicationAuthority, http.Handler, error) {
+	bad := errors.New("Futures V2 private publication database authority is invalid")
+	dsn, err := databaseDSNForRole(cfg.Publication.DatabaseDSNFile, repo.StandardV2PublicationRole)
+	if err != nil {
+		return nil, nil, bad
+	}
+	var names []string
+	for _, g := range cfg.Publication.Grants {
+		names = append(names, g.Contract)
+	}
+	sort.Strings(names)
+	client, err := repo.NewStandardV2PublicationAuthority(ctx, dsn, repo.StandardV2WriteScope{
+		ReleaseRef: cfg.Grants[0].ReleaseRef, Epoch: cfg.Grants[0].ReleaseEpoch, SymbolsCSV: strings.Join(names, ","),
+	})
+	if err != nil {
+		return nil, nil, bad
+	}
+	if err = client.Check(ctx); err != nil {
+		client.Close()
+		return nil, nil, bad
+	}
+	h, err := api.NewStandardV2PublicationEndpoint(cfg.Publication.Grants, client.Dispatch)
+	if err != nil {
+		client.Close()
+		return nil, nil, bad
+	}
+	return client, h, nil
 }
 
 func prepareOwnedAuthority(ctx context.Context, cfg config) (*repo.StandardV2OwnedAuthorityClient, http.Handler, error) {

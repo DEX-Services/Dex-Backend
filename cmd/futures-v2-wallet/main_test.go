@@ -224,6 +224,7 @@ func TestNativePrivateWalletListener(t *testing.T) {
 		ClientCAFile:    localFile(t, files, "client-ca", clientCA.pem),
 		DatabaseDSNFile: localFile(t, files, "db-secret", []byte(dbURL.String())),
 		Grants:          []grantConfig{{symbol, writer, clientURI, release, 31}},
+		Publication:     &publicationConfig{DatabaseDSNFile: "/fixture-nonexistent-publication-secret"},
 	}
 	for label, mutate := range map[string]func(*config){
 		"wrong wallet hostname": func(c *config) { c.ServerName = "localhost" },
@@ -341,6 +342,20 @@ func TestNativePrivateWalletListener(t *testing.T) {
 		}
 	}
 	stop := start()
+	pubReq, e := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+addr+api.StandardFuturesV2PublicationPath, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	pubTr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{clientGood}}, DisableKeepAlives: true}
+	defer pubTr.CloseIdleConnections()
+	pubRes, e := (&http.Client{Transport: pubTr, Timeout: 6 * time.Second}).Do(pubReq)
+	if e != nil {
+		t.Fatal("default-off publication route probe failed", e)
+	}
+	pubRes.Body.Close()
+	if pubRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("disabled publication route was mounted on real wallet listener: %d", pubRes.StatusCode)
+	}
 	for label, pair := range map[string]tls.Certificate{"missing client certificate": {}, "unapproved client URI": clientWrong} {
 		if _, code, err := sent(pair, cmd, lease, tls.VersionTLS13); err == nil || code != 0 {
 			t.Fatalf("%s made HTTP request", label)
@@ -393,5 +408,42 @@ func TestPrivateOwnedAuthorityDefaultOffDoesNotReadCredentials(t *testing.T) {
 	if err := run(context.Background(), []string{"serve", "-config", conf}, &result); err != nil ||
 		!strings.Contains(result.String(), "disabled") {
 		t.Fatalf("disabled listener consulted the owned authority: %q %v", result.String(), err)
+	}
+}
+
+func TestPublicationPeerConfigurationIsDefaultOffAndIndependent(t *testing.T) {
+	const matcher, publisher, server = "spiffe://fixture.local/matcher", "spiffe://fixture.local/publisher", "spiffe://fixture.local/wallet"
+	const sym, release = "BTC-BI2XUSD", "fixture-release"
+	matchers := map[string]bool{matcher: true}
+	markets := []string{sym}
+	cfg := config{ServerURI: server}
+	peers, ok := publicationPeers(cfg, markets, matchers, release, 2)
+	if !ok || len(peers) != 0 {
+		t.Fatal("default unexpectedly enabled a publication peer")
+	}
+	cfg.Publication = &publicationConfig{DatabaseDSNFile: "/not-a-real-publisher-credential", Grants: []api.StandardV2PublicationGrant{
+		{Contract: sym, ClientURI: publisher, ReleaseRef: release, ReleaseEpoch: 2, Destination: "fixture-dest"},
+	}}
+	peers, ok = publicationPeers(cfg, markets, matchers, release, 2)
+	if !ok || len(peers) != 0 {
+		t.Fatal("disabled opt-in looked at a configured publisher")
+	}
+	cfg.Publication.Enabled = true
+	peers, ok = publicationPeers(cfg, markets, matchers, release, 2)
+	if !ok || len(peers) != 1 || !peers[publisher] || matchers[publisher] {
+		t.Fatal("independent publication workload not isolated")
+	}
+	grant := cfg.Publication.Grants[0]
+	for _, change := range []func(*api.StandardV2PublicationGrant){
+		func(g *api.StandardV2PublicationGrant) { g.ClientURI = matcher },
+		func(g *api.StandardV2PublicationGrant) { g.ClientURI = server },
+		func(g *api.StandardV2PublicationGrant) { g.Contract = "ETH-BI2XUSD" },
+		func(g *api.StandardV2PublicationGrant) { g.ReleaseEpoch = 3 },
+	} {
+		cfg.Publication.Grants[0] = grant
+		change(&cfg.Publication.Grants[0])
+		if _, ok := publicationPeers(cfg, markets, matchers, release, 2); ok {
+			t.Fatal("shared or out-of-release publication peer admitted")
+		}
 	}
 }

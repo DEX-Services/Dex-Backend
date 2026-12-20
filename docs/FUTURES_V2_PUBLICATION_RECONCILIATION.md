@@ -2,7 +2,7 @@
 
 This optional owner-installed PostgreSQL journal records reconciliation of
 **explicitly staged, committed ordinary owned opening receipts**. It does not
-run on startup, grant privileges, alter a wallet balance, mount an HTTP path,
+run on startup, grant privileges, alter a wallet balance, by itself mount an HTTP path,
 send an event, connect to a broker, attest an external response, fan out to
 WebSocket clients, or report live delivery. It does not handle closes.
 
@@ -42,8 +42,8 @@ WebSocket clients, or report live delivery. It does not handle closes.
    Staging and receipt/attestation/ack records are durable; no delivery is
    inferred from the existence of an opening receipt or outbox reference.
 
-The migration does not install publisher auth, clients, role grants or
-network listeners. Production would additionally need independently approved
+The journal migration does not provision publisher identity, clients, role
+grants, or network listeners. The separate opt-in transport is described below. Production would additionally need independently approved
 publisher identity, secure connection configuration, evidence importer and
 signer/destination validation, a broker and payload schema plus consumer
 deduplication/fan-out evidence, proved complete source intake and a rollback
@@ -62,3 +62,48 @@ exact receipt, reads as a dedicated login over TLS, refuses self-attestation
 and changed/out-of-scope requests, rolls back an acknowledgement whose grant
 expires before actual COMMIT, then verifies one cursor movement and exact
 replay after PostgreSQL cold restart and grant rollover. No broker is invoked.
+
+
+## Optional private transport
+
+Only the separate standard `futures-v2-wallet` command can explicitly mount
+`POST /internal/v2/futures/publication-authority`. The public backend and
+default configuration do not register it. On the private listener, provide
+`publication: {enabled, databaseDSNFile, grants}`. Every grant pins exact
+`contract, clientURI, releaseRef, releaseEpoch, destination` in the already
+configured release, with publisher SPIFFE leaf identities distinct from
+the wallet server and all matcher identities. The existing bounded private
+listener requires mutual TLS 1.3 and separate trusted server/client roots.
+Browser credentials and matcher/gateway headers are rejected.
+
+The transport requires the separate opt-in SQL dispatcher migration and
+one protected verify-full PostgreSQL DSN for
+`bitdx_futures_v2_publication_caller`. A reviewed operator grant must allow
+only the pinned dispatcher (no base table, owner, direct read/ack, or other
+authority grants). The application checks the catalog each transaction;
+a revoked or excess grant is unavailable. An independent current publisher
+grant is separately checked in SQL against workload scope, destination, the
+exact role, opaque token digest, publisher epoch and release fence. Publish
+credentials travel only on this TLS path and are not logged or returned.
+
+- Headers: exact `X-BitDx-Publisher-Epoch` and `X-BitDx-Publisher-Token`.
+- Read body: `{operation:"read",symbol}`. Reply is the current `cursor`
+  and `destination`, with optional next `dispatchNo,effectId,eventHex,eventDigest`.
+  Hash and embedded exact scope are checked. The bytes are an internal
+  reconciliation envelope, not a public or broker payload.
+- Acknowledge body: `{operation:"ack",symbol,dispatchNo,effectId,eventDigest,
+  destinationReceiptRef,attestationDigest}`. Only previously independently
+  verified evidence may be acknowledged. Reply gives the original grant
+  epoch, exact receipt ref and event, and whether this was a replay. Status
+  is `attestation-recorded`, never a claim of direct delivery. Successful
+  reply happens only after a confirmed commit; unavailable responses require
+  same-identity retry or reconciliation.
+
+```sh
+BITDX_NATIVE_STANDARD_PUBLICATION_HTTP=1 \
+  /bin/sh internal/repo/testdata/run-standard-canonical-treasury-native.sh
+```
+
+This test exercises the real mTLS handler, catalog-pinned dispatcher and
+native PostgreSQL grant. The operator proof is synthetic test data; no live
+evidence importer, broker, or public client took part.

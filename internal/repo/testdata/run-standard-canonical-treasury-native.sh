@@ -107,10 +107,30 @@ GRANT EXECUTE ON FUNCTION bitdx_v2_authority.dispatch_ordinary_owned_v1(text,big
 SQL
  export DEX_CANONICAL_OWNED_HTTP_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_owned_caller password=$ownedpass sslmode=verify-full sslrootcert=$work/server.crt"
  BITDX_NATIVE_STANDARD_OWNED_HTTP=1 go test -race -count=1 ./internal/api -run '^TestNativeCanonicalFuturesV2OwnedTransport$' -v
-elif [ "${BITDX_NATIVE_STANDARD_OWNED_AUTHORITY:-0}" = 1 ] || [ "${BITDX_NATIVE_STANDARD_PUBLICATION:-0}" = 1 ]; then
+elif [ "${BITDX_NATIVE_STANDARD_OWNED_AUTHORITY:-0}" = 1 ] || [ "${BITDX_NATIVE_STANDARD_PUBLICATION:-0}" = 1 ] ||
+     [ "${BITDX_NATIVE_STANDARD_PUBLICATION_HTTP:-0}" = 1 ]; then
  psql -f internal/repo/sql/futures_v2_ordinary_recovery_snapshot_v1.sql
  psql -f internal/repo/sql/futures_v2_ordinary_owned_authority_v1.sql
  psql -f internal/repo/testdata/standard_canonical_owned_authority_native.sql
+ if [ "${BITDX_NATIVE_STANDARD_PUBLICATION_HTTP:-0}" = 1 ]; then
+  psql -f internal/repo/sql/futures_v2_ordinary_publication_journal_v1.sql
+  psql -f internal/repo/sql/futures_v2_ordinary_publication_transport_v1.sql
+  pubpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+  psql -v publisher_password="$pubpass" -f internal/repo/testdata/standard_canonical_publication_journal_setup.sql
+  psql -v pubpass="$pubpass" <<'SQL'
+CREATE ROLE bitdx_futures_v2_publication_caller LOGIN PASSWORD :'pubpass';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_publication_caller;
+GRANT EXECUTE ON FUNCTION
+ bitdx_v2_authority.dispatch_ordinary_publication_v1(text,bigint,text,text,bigint,bytea,text,bigint,text,bytea,text,bytea)
+ TO bitdx_futures_v2_publication_caller;
+SET ROLE bitdx_futures_v2_wallet_authority;
+UPDATE bitdx_v2_authority.ordinary_publication_grants_v1 SET publisher_role='bitdx_futures_v2_publication_caller',
+ grant_epoch=2,grant_digest=sha256('fixture-publication-native-token-02'::bytea),approval_ref='native-publication-fixture-2',
+ expires_at=clock_timestamp()+interval '5 minutes' WHERE symbol='BTC-BI2XUSD';
+SQL
+  export DEX_CANONICAL_PUBLICATION_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_publication_caller password=$pubpass sslmode=verify-full sslrootcert=$work/server.crt"
+  go test -race -count=1 ./internal/api -run '^TestNativeCanonicalFuturesV2PublicationTransport$' -v
+ fi
  if [ "${BITDX_NATIVE_STANDARD_PUBLICATION:-0}" = 1 ]; then
   psql -f internal/repo/sql/futures_v2_ordinary_publication_journal_v1.sql
   publisherpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
