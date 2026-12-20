@@ -145,7 +145,8 @@ func (s *FuturesV2Store) allocateOrdinaryClearing(ctx context.Context, symbol, o
 		 OR EXISTS(SELECT 1 FROM futures_v2_funding WHERE user_id=$1 AND remaining_raw>0)
 		 OR EXISTS(SELECT 1 FROM futures_v2_window_funds WHERE user_id=$1 AND remaining_raw>0)
 		 OR EXISTS(SELECT 1 FROM futures_v2_evidence WHERE kind IN ('funding','window-funding') AND payload->>'sourceRef'=$2)
-		 OR EXISTS(SELECT 1 FROM futures_v2_ordinary_clearing WHERE user_id=$1 OR source_ref=$2 OR symbol=$3)`, owner, reference, symbol).Scan(&mixed); e != nil {
+		 OR EXISTS(SELECT 1 FROM futures_v2_ordinary_clearing WHERE user_id=$1 OR source_ref=$2 OR symbol=$3)
+		 OR EXISTS(SELECT 1 FROM public.users WHERE id=$1 AND wallet_type IN ($4,$5))`, owner, reference, symbol, OrdinaryTreasuryWalletRole, OrdinaryCustodyWalletRole).Scan(&mixed); e != nil {
 			return e
 		}
 		if mixed {
@@ -196,7 +197,9 @@ func f2OrdinaryCheckLegacyOwner(ctx context.Context, tx pgx.Tx, owner string) er
 }
 
 func f2DedicatedClearingOwner(ctx context.Context, q f2WindowReader, owner string) (dedicated bool, e error) {
-	e = q.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM futures_v2_ordinary_clearing WHERE user_id=$1)", owner).Scan(&dedicated)
+	e = q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM futures_v2_ordinary_clearing WHERE user_id=$1)
+	 OR EXISTS(SELECT 1 FROM public.users WHERE id=$1 AND wallet_type IN ($2,$3))`,
+		owner, OrdinaryTreasuryWalletRole, OrdinaryCustodyWalletRole).Scan(&dedicated)
 	return
 }
 
