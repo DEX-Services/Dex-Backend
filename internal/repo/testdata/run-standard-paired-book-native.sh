@@ -1,5 +1,6 @@
 #!/bin/sh
 # Standard native whole-lot proof test; nothing here enables live trading.
+# BITDX_STANDARD_PAIRED_TREASURY=1 funds the BTC pocket with the real disposable Treasury adapter.
 set -eu
 umask 077
 base=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)

@@ -165,15 +165,65 @@ func runNativeStandardPairedCloseBook(t *testing.T, ctx context.Context, admin *
 	// Already fenced by TestNativeStandardFuturesV2SettlementEndpoint:
 	// current database/data_directory exactly match the owned temp fixture.
 	port := strconv.FormatUint(uint64(admin.Config().ConnConfig.Port), 10)
-	for _, name := range []string{"testdata/standard_owned_book_interop_fixture.sql", "sql/futures_v2_ordinary_order_holds_v1.sql",
+	fromTreasury := os.Getenv("BITDX_STANDARD_PAIRED_TREASURY") == "1"
+	directBTC, btcInitial := "true", "40000000"
+	if fromTreasury {
+		directBTC, btcInitial = "false", "0"
+	}
+	files := []string{"testdata/standard_owned_book_interop_fixture.sql", "sql/futures_v2_ordinary_order_holds_v1.sql",
 		"sql/futures_v2_ordinary_opening_fill_v1.sql", "sql/futures_v2_ordinary_opening_fees_v1.sql",
-		"sql/futures_v2_ordinary_paired_close_v1.sql", "testdata/standard_paired_book_interop_fixture.sql"} {
-		cmd := exec.CommandContext(ctx, filepath.Join(pg, "psql"), "-X", "-v", "ON_ERROR_STOP=1", "-h", pgdir, "-p", port,
-			"-U", "bitdx_fixture_owner", "-d", "bitdx_standard_read_fixture", "-f", filepath.Join("../repo", name))
+		"sql/futures_v2_ordinary_paired_close_v1.sql", "testdata/standard_paired_book_interop_fixture.sql"}
+	if fromTreasury {
+		files = append(files, "testdata/standard_paired_book_treasury_pre.sql", "sql/futures_v2_ordinary_treasury_first_v1.sql",
+			"testdata/standard_paired_book_treasury_binding.sql")
+	}
+	for _, name := range files {
+		cmd := exec.CommandContext(ctx, filepath.Join(pg, "psql"), "-X", "-v", "ON_ERROR_STOP=1", "-v", "direct_btc_funding="+directBTC,
+			"-v", "btc_initial="+btcInitial, "-h", pgdir, "-p", port, "-U", "bitdx_fixture_owner", "-d", "bitdx_standard_read_fixture",
+			"-f", filepath.Join("../repo", name))
 		cmd.Env = []string{"HOME=" + pgdir, "PATH=" + os.Getenv("PATH")}
 		if raw, e := cmd.CombinedOutput(); e != nil {
 			t.Fatalf("paired fixture %s: %v\n%s", name, e, raw)
 		}
+	}
+	allocate := func(wantReplay bool) {
+		t.Helper()
+		const rid = "190bdffd-3d47-4d38-bf57-23bc0b6133fe"
+		dsn := os.Getenv("DEX_STANDARD_V2_TREASURY_TEST_DSN")
+		cfg, e := pgxpool.ParseConfig(dsn)
+		if e != nil || cfg.ConnConfig.Host != "127.0.0.1" || cfg.ConnConfig.Port != admin.Config().ConnConfig.Port ||
+			cfg.ConnConfig.Database != "bitdx_standard_read_fixture" || cfg.ConnConfig.User != "bitdx_futures_v2_treasury_caller" ||
+			cfg.ConnConfig.TLSConfig == nil || cfg.ConnConfig.TLSConfig.InsecureSkipVerify || len(cfg.ConnConfig.Fallbacks) != 0 {
+			t.Fatal("not the independently scoped disposable TLS Treasury authority")
+		}
+		s, e := repo.NewStandardOrdinaryTreasuryAuthority(ctx, dsn, repo.StandardV2WriteScope{ReleaseRef: nativeBookRelease, Epoch: 31, SymbolsCSV: nativeBookSymbol})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer s.Close()
+		r, e := s.AllocateOrdinaryClearingFromTreasury(ctx, rid, "admin", nativeBookSymbol, 40_000_000)
+		if e != nil || r.RequestID != rid || r.AmountRaw != 40_000_000 || r.Replayed != wantReplay {
+			t.Fatalf("not the exact first Treasury allocation/replay: %+v %v", r, e)
+		}
+		var capital, cash, asset int64
+		var receipts int
+		e = admin.QueryRow(ctx, `SELECT
+			(SELECT available_raw::bigint FROM public.platform_treasury_balances WHERE asset='BI2XUSD'),
+			(SELECT "BI2XUSD_locked"::bigint FROM public.user_balances WHERE user_id='pc-clear-btc'),
+			(SELECT available_raw::bigint FROM public.platform_treasury_balances WHERE asset='USDT'),
+			(SELECT count(*) FROM bitdx_v2_authority.ordinary_treasury_first_transfers_v1
+			 WHERE request_id=$1::uuid AND treasury_before=70000000 AND treasury_after=30000000 AND amount_raw=40000000)
+		`, rid).Scan(&capital, &cash, &asset, &receipts)
+		wantCash := int64(40_000_000)
+		if wantReplay {
+			wantCash = 38_000_000
+		}
+		if e != nil || capital != 30_000_000 || cash != wantCash || asset != 300_000_000 || receipts != 1 {
+			t.Fatalf("Treasury replay altered cash/active clearing: source=%d correct BTC custody=%d unrelated asset=%d receipts=%d (%v)", capital, cash, asset, receipts, e)
+		}
+	}
+	if fromTreasury {
+		allocate(false)
 	}
 	dir, e := os.MkdirTemp("/tmp", "bitdx-v2-wallet-interop-")
 	if e != nil {
@@ -356,6 +406,10 @@ func runNativeStandardPairedCloseBook(t *testing.T, ctx context.Context, admin *
 		t.Fatalf("owned paired close PostgreSQL restart: %v %s", e, out)
 	}
 	run("replay", 8, history)
+	if fromTreasury {
+		allocate(true)
+		t.Log("the exact pre-funded Treasury-created BTC pocket funded all native closes; cold Treasury replay did not reset principal, create a pool or debit again")
+	}
 	if final := audit(); !slices.Equal(history, final) {
 		t.Fatal("cold replay changed original P&L receipts")
 	}

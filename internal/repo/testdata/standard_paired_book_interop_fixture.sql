@@ -4,7 +4,7 @@ INSERT INTO public.user_balances(user_id,market_type,"BI2XUSD","BI2XUSD_locked")
 SELECT 'pc-'||case_id||'-'||u,'FUTURES',500000000,0
 FROM generate_series(1,4) case_id CROSS JOIN unnest(ARRAY['long','short','other-long','other-short']) u;
 INSERT INTO public.user_balances(user_id,market_type,"BI2XUSD","BI2XUSD_locked") VALUES
- ('pc-clear-btc','FUTURES',40000000,0),('pc-clear-eth','FUTURES',100000000,0),('pc-unfunded-sol','FUTURES',0,0);
+ ('pc-clear-btc','FUTURES',:btc_initial,0),('pc-clear-eth','FUTURES',100000000,0),('pc-unfunded-sol','FUTURES',0,0);
 GRANT UPDATE("BI2XUSD") ON public.user_balances TO bitdx_futures_v2_wallet_authority;
 CREATE SCHEMA paired_fixture AUTHORIZATION bitdx_futures_v2_wallet_authority;
 SET ROLE bitdx_futures_v2_wallet_authority;
@@ -20,11 +20,14 @@ SELECT 'fixture-release-write-v1',31,b,'wallet-fixture-writer-a',7,sha256('synth
  clock_timestamp()+interval '2 hours',clock_timestamp()+interval '30 minutes',true
 FROM unnest(ARRAY['ETH-BI2XUSD','SOL-BI2XUSD']) b;
 INSERT INTO bitdx_v2_authority.ordinary_close_allocation_proofs_v1 VALUES
- ('fixture-release-write-v1',31,'BTC-BI2XUSD','pc-clear-btc','BI2XUSD',40000000,40000000,'synthetic-reconciled-funding-btc','pc-btc-approve',clock_timestamp()+interval '30 minutes',true),
  ('fixture-release-write-v1',31,'ETH-BI2XUSD','pc-clear-eth','BI2XUSD',100000000,100000000,'synthetic-reconciled-funding-eth','pc-eth-approve',clock_timestamp()+interval '30 minutes',true),
  ('fixture-release-write-v1',31,'SOL-BI2XUSD','pc-unfunded-sol','BI2XUSD',20000000,20000000,'synthetic-funding-proof-with-no-cash-sol','pc-sol-approve',clock_timestamp()+interval '30 minutes',true);
 BEGIN ISOLATION LEVEL SERIALIZABLE;
+\if :direct_btc_funding
+INSERT INTO bitdx_v2_authority.ordinary_close_allocation_proofs_v1 VALUES
+ ('fixture-release-write-v1',31,'BTC-BI2XUSD','pc-clear-btc','BI2XUSD',40000000,40000000,'synthetic-reconciled-funding-btc','pc-btc-approve',clock_timestamp()+interval '30 minutes',true);
 SELECT bitdx_v2_authority.register_ordinary_close_pool_v1('fixture-release-write-v1',31,'BTC-BI2XUSD');
+\endif
 SELECT bitdx_v2_authority.register_ordinary_close_pool_v1('fixture-release-write-v1',31,'ETH-BI2XUSD');
 DO $$
 BEGIN
@@ -34,7 +37,7 @@ BEGIN
  EXCEPTION WHEN SQLSTATE 'P8702' THEN RAISE NOTICE 'PASS: approval without actual prefunded custody cannot open a pool'; END;
 END $$;
 COMMIT;
-SELECT paired_fixture.assert_true("BI2XUSD"=40000000 AND "BI2XUSD_locked"=40000000,'BTC clearing locks exactly its separately funded 40')
+SELECT paired_fixture.assert_true("BI2XUSD"=:btc_initial AND "BI2XUSD_locked"=:btc_initial,'BTC clearing begins with the independent fixture allocation or zero for Treasury mode')
 FROM public.user_balances WHERE user_id='pc-clear-btc' AND market_type='FUTURES';
 
 CREATE FUNCTION paired_fixture.pc_open(case_id int,lane text,price bigint) RETURNS void
