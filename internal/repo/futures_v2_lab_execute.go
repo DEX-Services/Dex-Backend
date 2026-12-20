@@ -31,6 +31,9 @@ type f2Match struct {
 	ForcedSide               string `json:"forcedSide,omitempty"`
 	IncidentID               string `json:"incidentId,omitempty"`
 	NormalExecutionExhausted bool   `json:"normalExecutionExhausted,omitempty"`
+	MarkPriceRaw             int64  `json:"markPriceRaw,omitempty"`
+	ObservedAtUnixNano       int64  `json:"observedAtUnixNano,omitempty"`
+	PolicyID                 string `json:"policyId,omitempty"`
 }
 type f2ExecutionLeg struct {
 	order                                                       f2Order
@@ -83,7 +86,7 @@ func (s *FuturesV2Store) checkOpening(ctx context.Context, tx pgx.Tx, x *f2Execu
 	}
 	return nil
 }
-func f2CheckReduction(ctx context.Context, tx pgx.Tx, x *f2ExecutionLeg, market string, isMaker, forcedMatch bool) error {
+func f2CheckReduction(ctx context.Context, tx pgx.Tx, x *f2ExecutionLeg, market string, isMaker, forcedMatch, actualGap bool) error {
 	l := x.lot
 	if l.symbol != market || l.version != x.version || l.version == math.MaxInt64 || x.side == l.side || x.quantity > l.qty || l.qty <= 0 {
 		return w.ErrConflict
@@ -115,11 +118,11 @@ func f2CheckReduction(ctx context.Context, tx pgx.Tx, x *f2ExecutionLeg, market 
 	if l.side == "SHORT" {
 		x.pnl = -x.pnl
 	}
-	if x.pnl < 0 && -x.pnl > x.risk {
+	if x.pnl < 0 && -x.pnl > x.risk && !(x.force && actualGap) {
 		return w.ErrUnfunded
 	}
 	if x.force {
-		if x.pnl >= 0 || -x.pnl != x.risk {
+		if x.pnl >= 0 || (!actualGap && -x.pnl != x.risk) || (actualGap && -x.pnl <= x.risk) {
 			return w.ErrConflict
 		}
 		x.forceFee, e = f2MulDiv(entry, p.bankruptcy, f2Rate, false)
@@ -194,7 +197,7 @@ func (s *FuturesV2Store) applyReduction(ctx context.Context, tx pgx.Tx, x *f2Exe
  entry_notional_raw=entry_notional_raw-$5 WHERE lot_id=$1`, l.id, x.risk, x.fee, x.quantity, x.opening)
 	return e
 }
-func (s *FuturesV2Store) execute(ctx context.Context, tx pgx.Tx, c w.Command, r *w.Receipt) error {
+func (s *FuturesV2Store) execute(ctx context.Context, tx pgx.Tx, c w.Command, r *w.Receipt, gap *f2GapBooking) error {
 	if !f2NoneMoney(c) || !f2ID.MatchString(c.EvidenceID) || c.ExpectedVersion != 0 || c.UserID != "" || c.OrderID != "" || c.PolicyID != "" {
 		return w.ErrInvalid
 	}
@@ -214,13 +217,39 @@ func (s *FuturesV2Store) execute(ctx context.Context, tx pgx.Tx, c w.Command, r 
 	if gate.Restricted && (!m.BuyReduce || !m.SellReduce) {
 		return w.ErrConflict
 	}
-	forced := m.Mode == "bankruptcy-adl"
+	actualGap := m.Mode == "bankruptcy-gap"
+	if actualGap {
+		var abandoned bool
+		if e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM futures_v2_window_gap_abandoned WHERE evidence_id=$1)", c.EvidenceID).Scan(&abandoned); e != nil {
+			return e
+		}
+		if abandoned {
+			return w.ErrConflict
+		}
+	}
+	if c.WindowVersion > 0 && (!gate.Restricted || !m.BuyReduce || !m.SellReduce || actualGap) {
+		return w.ErrConflict
+	}
+	if gate.Restricted && !actualGap && c.WindowVersion == 0 {
+		strict, e := f2GapEnabled(ctx, tx, c.Symbol)
+		if e != nil {
+			return e
+		}
+		if strict {
+			return w.ErrConflict
+		}
+	}
+	forced := m.Mode == "bankruptcy-adl" || actualGap
 	if forced {
-		if !m.BuyReduce || !m.SellReduce || !m.NormalExecutionExhausted ||
+		if !m.BuyReduce || !m.SellReduce || m.NormalExecutionExhausted == actualGap ||
 			(m.ForcedSide != "BUY" && m.ForcedSide != "SELL") || !f2ID.MatchString(c.IncidentID) || m.IncidentID != c.IncidentID {
 			return w.ErrInvalid
 		}
 	} else if (m.Mode != "" && m.Mode != "voluntary") || m.ForcedSide != "" || c.IncidentID != "" || m.IncidentID != "" {
+		return w.ErrInvalid
+	}
+	mark := m.MarkPriceRaw != 0 || m.ObservedAtUnixNano != 0 || m.PolicyID != ""
+	if mark && (!forced || m.MarkPriceRaw <= 0 || m.ObservedAtUnixNano <= 0 || !f2ID.MatchString(m.PolicyID)) {
 		return w.ErrInvalid
 	}
 	n, e := f2MulDiv(m.QtyRaw, m.PriceRaw, f2NotionalDen, false)
@@ -249,7 +278,7 @@ func (s *FuturesV2Store) execute(ctx context.Context, tx pgx.Tx, c w.Command, r 
 			if !s.allowed[x.owner] {
 				return w.ErrConflict
 			}
-			e = f2CheckReduction(ctx, tx, x, m.Symbol, m.MakerSide == role, forced)
+			e = f2CheckReduction(ctx, tx, x, m.Symbol, m.MakerSide == role, forced, actualGap)
 		} else {
 			if !f2ID.MatchString(id) {
 				return w.ErrInvalid
@@ -268,11 +297,30 @@ func (s *FuturesV2Store) execute(ctx context.Context, tx pgx.Tx, c w.Command, r 
 	if buy.owner == sell.owner {
 		return w.ErrConflict
 	}
+	if mark {
+		d := &buy
+		if sell.force {
+			d = &sell
+		}
+		if e = f2CheckGapMark(ctx, tx, m, d); e != nil {
+			return e
+		}
+	}
 	// A close backed by an opening side can only proceed when its realized cash
 	// delta is zero. A PnL transfer can be funded by the other matched side's
 	// loss, but not minted from an unrelated balance, reserve, or arbitrary key.
 	if buy.pnl != -sell.pnl {
 		return w.ErrUnfunded
+	}
+	if actualGap {
+		debtor, winner := &buy, &sell
+		if sell.force {
+			debtor, winner = &sell, &buy
+		}
+		*gap, e = f2PrepareGap(ctx, tx, c, m, debtor, winner)
+		if e != nil {
+			return e
+		}
 	}
 	for _, x := range legs {
 		if x.reduce {

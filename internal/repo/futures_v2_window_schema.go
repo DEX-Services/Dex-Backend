@@ -35,6 +35,23 @@ CREATE TABLE IF NOT EXISTS futures_v2_window_losses (
  event_seq bigint NOT NULL CHECK(event_seq>0)
 );
 CREATE INDEX IF NOT EXISTS futures_v2_window_losses_window ON futures_v2_window_losses(window_id,incident_id);
+CREATE TABLE IF NOT EXISTS futures_v2_window_gap_scopes (
+ symbol text PRIMARY KEY REFERENCES futures_v2_window_scopes(symbol)
+);
+CREATE TABLE IF NOT EXISTS futures_v2_window_gap_origins (
+ evidence_id text PRIMARY KEY REFERENCES futures_v2_evidence(evidence_id),
+ effect_id text UNIQUE NOT NULL REFERENCES futures_v2_receipts(effect_id),
+ execution_id text UNIQUE NOT NULL REFERENCES futures_v2_executions(proof_id)
+);
+CREATE TABLE IF NOT EXISTS futures_v2_window_gap_rejections (
+ evidence_id text PRIMARY KEY REFERENCES futures_v2_evidence(evidence_id),
+ effect_id text UNIQUE NOT NULL,
+ symbol text NOT NULL REFERENCES futures_v2_window_gap_scopes(symbol),
+ request_hash bytea NOT NULL CHECK(octet_length(request_hash)=32)
+);
+CREATE TABLE IF NOT EXISTS futures_v2_window_gap_abandoned (
+ evidence_id text PRIMARY KEY REFERENCES futures_v2_window_gap_rejections(evidence_id)
+);
 CREATE TABLE IF NOT EXISTS futures_v2_window_funds (
  window_id text NOT NULL REFERENCES futures_v2_windows(window_id),
  source_id text PRIMARY KEY REFERENCES futures_v2_evidence(evidence_id),
@@ -98,7 +115,7 @@ END $f$;
 DO $triggers$
 DECLARE t text;
 BEGIN
- FOREACH t IN ARRAY ARRAY['futures_v2_window_scopes','futures_v2_window_caps'] LOOP
+ FOREACH t IN ARRAY ARRAY['futures_v2_window_scopes','futures_v2_window_caps','futures_v2_window_gap_scopes','futures_v2_window_gap_origins','futures_v2_window_gap_rejections','futures_v2_window_gap_abandoned'] LOOP
   IF NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.'||t) AND tgname='f2_window_immutable') THEN
    EXECUTE format('CREATE TRIGGER f2_window_immutable BEFORE UPDATE OR DELETE ON public.%I FOR EACH ROW EXECUTE FUNCTION public.futures_v2_prevent_rewrite()',t);
   END IF;

@@ -127,6 +127,37 @@ func (s *FuturesV2Store) GetWindowRisk(ctx context.Context, symbol string) (Wind
 	return v, nil
 }
 
+// RestrictedWindowInfo identifies exactly one pending, opted-in market
+// window. This snapshot authorizes nothing by itself; wallet writes verify
+// the same identity/revision again under the cash-and-lot transaction lock.
+type RestrictedWindowInfo struct {
+	Symbol, WindowID string
+	Version          int64
+}
+
+func f2RestrictedWindow(ctx context.Context, q f2WindowReader, symbol string) (RestrictedWindowInfo, error) {
+	v := RestrictedWindowInfo{Symbol: symbol}
+	e := q.QueryRow(ctx, `WITH live_scope AS (
+	 SELECT x.window_id,x.version FROM futures_v2_windows x
+	 WHERE x.symbol=$1 AND x.state IN ('OPEN','SEALED')
+	 AND EXISTS(SELECT 1 FROM futures_v2_window_losses l JOIN futures_v2_incidents i USING(incident_id)
+	  WHERE l.window_id=x.window_id AND i.state='PENDING')
+	 LIMIT 2)
+	SELECT window_id,version FROM live_scope WHERE (SELECT count(*) FROM live_scope)=1`, symbol).
+		Scan(&v.WindowID, &v.Version)
+	if e != nil {
+		return RestrictedWindowInfo{}, f2MapError(e)
+	}
+	return v, nil
+}
+
+func (s *FuturesV2Store) GetRestrictedWindow(ctx context.Context, symbol string) (RestrictedWindowInfo, error) {
+	if !f2ID.MatchString(symbol) {
+		return RestrictedWindowInfo{}, w.ErrInvalid
+	}
+	return f2RestrictedWindow(ctx, s.pool, symbol)
+}
+
 func f2RejectLegacyWindowRecovery(ctx context.Context, tx pgx.Tx, symbol string) error {
 	var enabled bool
 	e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM futures_v2_window_scopes WHERE symbol=$1)`, symbol).Scan(&enabled)
@@ -263,6 +294,10 @@ func (s *FuturesV2Store) windowManifest(ctx context.Context, tx pgx.Tx, a f2Wind
 		return nil, nil, nil, w.ErrConflict
 	}
 	affected := map[string]bool{}
+	gapScope, e := f2GapEnabled(ctx, tx, a.Symbol)
+	if e != nil {
+		return nil, nil, nil, e
+	}
 	for i := range losses {
 		x := &losses[i]
 		if e = f2Evidence(ctx, tx, x.Evidence, "historical-deficit", &x.Proof); e != nil {
@@ -285,6 +320,11 @@ func (s *FuturesV2Store) windowManifest(ctx context.Context, tx pgx.Tx, a f2Wind
 		}
 		if pnl >= 0 || -pnl <= h.RiskRaw || -pnl-h.RiskRaw != x.Loss {
 			return nil, nil, nil, w.ErrConflict
+		}
+		if gapScope {
+			if e = f2VerifyGapOrigin(ctx, tx, *x); e != nil {
+				return nil, nil, nil, e
+			}
 		}
 		affected[x.Debtor] = true
 		affected[x.Payee] = true

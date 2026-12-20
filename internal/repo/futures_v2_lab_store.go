@@ -102,15 +102,25 @@ func (s *FuturesV2Store) Apply(ctx context.Context, c w.Command) (out w.Receipt,
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return out, err
 	}
+	if c.WindowVersion > 0 {
+		current, e := f2RestrictedWindow(ctx, tx, c.Symbol)
+		if e != nil {
+			return out, e
+		}
+		if current.WindowID != c.WindowID || current.Version != c.WindowVersion {
+			return out, w.ErrConflict
+		}
+	}
 	ctx = context.WithValue(ctx, f2AuditKey{}, &f2AuditScope{effect: c.EffectID})
 	out = w.Receipt{EffectID: c.EffectID, Kind: c.Kind, Symbol: c.Symbol, EvidenceID: c.EvidenceID, IncidentID: c.IncidentID, WindowID: c.WindowID, Status: "applied"}
+	var gap f2GapBooking
 	switch c.Kind {
 	case "reserve":
 		err = s.reserve(ctx, tx, c, &out)
 	case "cancel":
 		err = s.cancel(ctx, tx, c, &out)
 	case "execute":
-		err = s.execute(ctx, tx, c, &out)
+		err = s.execute(ctx, tx, c, &out, &gap)
 	case "recover":
 		if err = f2RejectLegacyWindowRecovery(ctx, tx, c.Symbol); err == nil {
 			err = s.recover(ctx, tx, c, &out)
@@ -134,8 +144,16 @@ func (s *FuturesV2Store) Apply(ctx context.Context, c w.Command) (out w.Receipt,
 	if _, err = tx.Exec(ctx, `INSERT INTO futures_v2_receipts(effect_id,request_hash,receipt) VALUES ($1,$2,$3)`, c.EffectID, hash[:], b); err != nil {
 		return out, err
 	}
-	if err = appendV2BookEvent(ctx, tx, c, out); err != nil {
+	if err = appendV2BookEvent(ctx, tx, c, out, gap.seq); err != nil {
 		return w.Receipt{}, err
+	}
+	if gap.seq > 0 {
+		if err = s.publishGap(ctx, tx, c, gap); err != nil {
+			if errors.Is(err, w.ErrUnfunded) && tx.Rollback(ctx) == nil {
+				s.recordGapRejection(ctx, c, hash)
+			}
+			return w.Receipt{}, err
+		}
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return w.Receipt{}, err

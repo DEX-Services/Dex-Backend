@@ -66,12 +66,15 @@ func InstallFuturesV2BookRecovery(ctx context.Context, pool *pgxpool.Pool) error
 
 // appendV2BookEvent must run after writing the settlement receipt and before
 // committing the same wallet transaction. No independent cash or book write.
-func appendV2BookEvent(ctx context.Context, tx pgx.Tx, c w.Command, receipt w.Receipt) error {
+func appendV2BookEvent(ctx context.Context, tx pgx.Tx, c w.Command, receipt w.Receipt, explicitSequence int64) error {
 	var enabled bool
 	if e := tx.QueryRow(ctx, `SELECT to_regclass('public.futures_v2_book_events') IS NOT NULL`).Scan(&enabled); e != nil {
 		return e
 	}
 	if !enabled {
+		if explicitSequence != 0 {
+			return w.ErrConflict
+		}
 		return nil
 	}
 	if c.Kind == "reserve" && c.TimeInForce != "GTC" && c.TimeInForce != "IOC" {
@@ -82,6 +85,10 @@ func appendV2BookEvent(ctx context.Context, tx pgx.Tx, c w.Command, receipt w.Re
 	}
 	b, e := json.Marshal(c)
 	if e != nil {
+		return e
+	}
+	if explicitSequence != 0 {
+		_, e = tx.Exec(ctx, `INSERT INTO futures_v2_book_events(sequence,effect_id,symbol,command) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4)`, explicitSequence, c.EffectID, c.Symbol, b)
 		return e
 	}
 	_, e = tx.Exec(ctx, `INSERT INTO futures_v2_book_events(effect_id,symbol,command) VALUES($1,$2,$3)`, c.EffectID, c.Symbol, b)
@@ -467,12 +474,16 @@ func f2CheckBookEvidence(ctx context.Context, tx pgx.Tx, symbol string) error {
 	// These V2 tables provide append-only evidence. An absent/disabled trigger
 	// invalidates recovery, even before a changed proof is observed. Database
 	// superusers/owners able to rewrite schema remain outside this trust model.
-	if e := tx.QueryRow(ctx, `SELECT count(*)=5 FROM (VALUES
+	if e := tx.QueryRow(ctx, `SELECT count(*)=9 FROM (VALUES
  ('public.futures_v2_book_events','f2_book_immutable'),
  ('public.futures_v2_receipts','futures_v2_immutable'),
  ('public.futures_v2_executions','futures_v2_immutable'),
  ('public.futures_v2_evidence','futures_v2_immutable'),
- ('public.futures_v2_policies','futures_v2_immutable')
+ ('public.futures_v2_policies','futures_v2_immutable'),
+ ('public.futures_v2_window_gap_origins','f2_window_immutable'),
+ ('public.futures_v2_window_gap_scopes','f2_window_immutable'),
+ ('public.futures_v2_window_gap_rejections','f2_window_immutable'),
+ ('public.futures_v2_window_gap_abandoned','f2_window_immutable')
  ) AS required(relation,name) JOIN pg_catalog.pg_trigger t
  ON t.tgrelid=to_regclass(required.relation) AND t.tgname=required.name
  WHERE t.tgenabled IN ('O','A') AND t.tgfoid=to_regprocedure('public.futures_v2_prevent_rewrite()')`).Scan(&intact); e != nil {
@@ -488,7 +499,11 @@ func f2CheckBookEvidence(ctx context.Context, tx pgx.Tx, symbol string) error {
  EXISTS (SELECT 1 FROM futures_v2_evidence v LEFT JOIN futures_v2_executions x ON x.proof_id='execution:'||v.evidence_id AND x.symbol=$1
    LEFT JOIN futures_v2_book_events b ON b.effect_id=x.effect_id AND b.symbol=$1
       AND b.command->>'kind'='execute' AND b.command->>'evidenceId'=v.evidence_id
-   WHERE v.kind='matching' AND (v.payload->>'symbol'=$1 OR COALESCE(v.payload->>'symbol','')='') AND b.effect_id IS NULL)
+   WHERE v.kind='matching' AND (v.payload->>'symbol'=$1 OR COALESCE(v.payload->>'symbol','')='') AND b.effect_id IS NULL
+     AND NOT (COALESCE(v.payload->>'mode','')='bankruptcy-gap' AND EXISTS(
+       SELECT 1 FROM futures_v2_window_gap_abandoned a JOIN futures_v2_window_gap_rejections q USING(evidence_id)
+        WHERE a.evidence_id=v.evidence_id AND q.symbol=$1 AND v.payload->>'symbol'=$1
+          AND q.effect_id='v2-fill:'||v.evidence_id AND x.proof_id IS NULL)))
  OR EXISTS (SELECT 1 FROM futures_v2_executions x LEFT JOIN futures_v2_evidence v
       ON x.proof_id='execution:'||v.evidence_id AND v.kind='matching' AND v.payload->>'symbol'=$1
    LEFT JOIN futures_v2_book_events b ON b.effect_id=x.effect_id AND b.symbol=$1

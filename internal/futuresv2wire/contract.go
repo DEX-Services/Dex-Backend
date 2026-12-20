@@ -35,6 +35,7 @@ type Command struct {
 	EvidenceID      string `json:"evidenceId,omitempty"`
 	IncidentID      string `json:"incidentId,omitempty"`
 	WindowID        string `json:"windowId,omitempty"`
+	WindowVersion   int64  `json:"windowVersion,omitempty"`
 	ExpectedVersion int64  `json:"expectedVersion,omitempty"`
 	RiskRaw         int64  `json:"riskRaw,omitempty"`
 	FeeRaw          int64  `json:"feeRaw,omitempty"`
@@ -75,14 +76,28 @@ func (c Command) ValidateEnvelope() error {
 			return ErrInvalid
 		}
 	}
-	for _, n := range []int64{c.ExpectedVersion, c.RiskRaw, c.FeeRaw, c.OpeningRaw, c.QtyRaw, c.LimitPriceRaw, c.MaxPriceRaw, c.Leverage} {
+	for _, n := range []int64{c.ExpectedVersion, c.WindowVersion, c.RiskRaw, c.FeeRaw, c.OpeningRaw, c.QtyRaw, c.LimitPriceRaw, c.MaxPriceRaw, c.Leverage} {
 		if n < 0 {
 			return ErrInvalid
 		}
 	}
 	noMoney := c.RiskRaw == 0 && c.FeeRaw == 0 && c.OpeningRaw == 0 && c.QtyRaw == 0 && c.LimitPriceRaw == 0 && c.MaxPriceRaw == 0 && c.Leverage == 0 && c.Side == ""
-	if c.LotID != "" || (c.WindowID != "" && c.Kind != "recover-window") {
+	if c.LotID != "" {
 		return ErrInvalid
+	}
+	switch c.Kind {
+	case "cancel", "execute":
+		if (c.WindowID != "") != (c.WindowVersion > 0) {
+			return ErrInvalid
+		}
+	case "recover-window":
+		if c.WindowVersion != 0 {
+			return ErrInvalid
+		}
+	default:
+		if c.WindowID != "" || c.WindowVersion != 0 {
+			return ErrInvalid
+		}
 	}
 	if c.TimeInForce != "" && (c.Kind != "reserve" || (c.TimeInForce != "GTC" && c.TimeInForce != "IOC")) {
 		return ErrInvalid
