@@ -43,7 +43,7 @@ func TestNativeStandardFuturesV2SettlementEndpoint(t *testing.T) {
 		t.Fatal("not the owned TLS native wallet fixture")
 	}
 	timeout := 25 * time.Second
-	if os.Getenv("BITDX_STANDARD_OWNED_WALLET_PROBE") != "" {
+	if os.Getenv("BITDX_STANDARD_OWNED_WALLET_PROBE") != "" || os.Getenv("BITDX_STANDARD_PAIRED_CLOSE_PROBE") != "" {
 		timeout = 70 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -60,6 +60,10 @@ func TestNativeStandardFuturesV2SettlementEndpoint(t *testing.T) {
 	realData, e := filepath.EvalSymlinks(data)
 	if e != nil || realData != filepath.Join(root, "data") {
 		t.Fatal("wallet data directory is not owned by fixture")
+	}
+	if probe := os.Getenv("BITDX_STANDARD_PAIRED_CLOSE_PROBE"); probe != "" {
+		runNativeStandardPairedCloseBook(t, ctx, admin, dsn, dir, probe)
+		return
 	}
 	if probe := os.Getenv("BITDX_STANDARD_OWNED_WALLET_PROBE"); probe != "" {
 		runNativeStandardOwnedBookWallet(t, ctx, admin, dsn, dir, probe)
