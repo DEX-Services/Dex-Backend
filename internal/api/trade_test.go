@@ -265,3 +265,38 @@ func TestSpotFeeQuoteUsesSessionAccount(t *testing.T) {
 		t.Fatalf("session fee quote mismatch: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestFuturesFeeQuoteBindsSessionAndMarket(t *testing.T) {
+	got := make(chan string, 4)
+	ts, jwt := newTestTradeServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/futures-fees" {
+			t.Errorf("wrong engine path: %s", r.URL.Path)
+		}
+		got <- r.URL.Query().Get("account") + ":" + r.URL.Query().Get("symbol")
+		_, _ = w.Write([]byte(`{"symbol":"BI2X-BI2XUSD","makerRate":"0.00015","takerRate":"0.00045","liquidationRate":"0.01","maintenanceMarginRate":"0.005","isolatedTriggerPolicy":"maintenance-only"}`))
+	})
+	const path = "/trade/futures-fees?symbol=BI2X-BI2XUSD"
+	w := httptest.NewRecorder()
+	ts.FuturesFees(w, httptest.NewRequest(http.MethodGet, path, nil))
+	if w.Code != http.StatusUnauthorized || len(got) != 0 {
+		t.Fatalf("public quote: %d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	ts.FuturesFees(w, sessionRequest(t, jwt, "user-A", http.MethodGet, path+"&account=user-B", ""))
+	if w.Code != http.StatusBadRequest || len(got) != 0 {
+		t.Fatalf("spoofed quote: %d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	ts.FuturesFees(w, sessionRequest(t, jwt, "user-A", http.MethodGet, path, ""))
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "private, no-store" ||
+		len(got) != 1 || <-got != "user-A:BI2X-BI2XUSD" ||
+		!strings.Contains(w.Body.String(), `"accountId":"user-A"`) ||
+		!strings.Contains(w.Body.String(), `"liquidationRate":"0.01"`) {
+		t.Fatalf("session Futures quote mismatch: %d %s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	ts.FuturesFees(w, sessionRequest(t, jwt, "user-A", http.MethodGet, "/trade/futures-fees?symbol=BTC-BI2XUSD", ""))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("wrong-market engine quote should be unavailable: %d %s", w.Code, w.Body.String())
+	}
+}

@@ -341,6 +341,7 @@ func main() {
 	mux.HandleFunc("/trade/fills", tradeSrv.Fills)
 	mux.HandleFunc("/trade/funding-history", tradeSrv.FundingHistory)
 	mux.HandleFunc("/trade/spot-fees", tradeSrv.SpotFees)
+	mux.HandleFunc("/trade/futures-fees", tradeSrv.FuturesFees)
 	mux.HandleFunc("/trade/spot-buy-quote", tradeSrv.SpotBuyQuote)
 	mux.HandleFunc("/trade/pnl-history", tradeSrv.PnlHistory)
 	mux.HandleFunc("/trade/positions", tradeSrv.Positions)

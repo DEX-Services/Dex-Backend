@@ -863,6 +863,36 @@ func (s *TradeServer) SpotFees(w http.ResponseWriter, r *http.Request) {
 	}{SpotFeeResponse: rates, AccountID: account})
 }
 
+// FuturesFees returns the signed engine quote for the authenticated wallet
+// only. The browser cannot ask about another account's subscription rate.
+func (s *TradeServer) FuturesFees(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	account, ok := s.claims(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	symbol := strings.TrimSpace(q.Get("symbol"))
+	if q.Has("account") || q.Has("accountId") || symbol == "" || len(symbol) > 64 {
+		writeError(w, http.StatusBadRequest, "only the Futures symbol may be supplied")
+		return
+	}
+	rates, err := s.Engine.FuturesFees(r.Context(), account, symbol)
+	if err != nil || rates.Symbol != symbol || rates.MakerRate == "" || rates.TakerRate == "" ||
+		rates.LiquidationRate == "" || rates.MaintenanceMarginRate == "" || rates.IsolatedTriggerPolicy != "maintenance-only" {
+		writeError(w, http.StatusServiceUnavailable, "Futures fee rates are unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		engineclient.FuturesFeeResponse
+		AccountID string `json:"accountId"`
+	}{FuturesFeeResponse: rates, AccountID: account})
+}
+
 // FundingHistory returns the caller's persisted funding payments.
 func (s *TradeServer) FundingHistory(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")

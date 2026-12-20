@@ -79,6 +79,21 @@ func (c *Client) SpotFees(ctx context.Context, account string) (SpotFeeResponse,
 	return result, err
 }
 
+type FuturesFeeResponse struct {
+	Symbol                string `json:"symbol"`
+	MakerRate             string `json:"makerRate"`
+	TakerRate             string `json:"takerRate"`
+	LiquidationRate       string `json:"liquidationRate"`
+	MaintenanceMarginRate string `json:"maintenanceMarginRate"`
+	IsolatedTriggerPolicy string `json:"isolatedTriggerPolicy"`
+}
+
+func (c *Client) FuturesFees(ctx context.Context, account, symbol string) (FuturesFeeResponse, error) {
+	var result FuturesFeeResponse
+	err := c.tradeCall(ctx, http.MethodGet, "/futures-fees", url.Values{"account": {account}, "symbol": {symbol}}, &result)
+	return result, err
+}
+
 type OrderResponse struct {
 	OrderID string `json:"orderId"`
 	Status  string `json:"status"`
