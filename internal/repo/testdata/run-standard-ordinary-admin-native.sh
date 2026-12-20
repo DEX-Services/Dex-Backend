@@ -48,4 +48,12 @@ export DEX_STANDARD_ORDINARY_TEST_DIR="$work"
 export DEX_ORDINARY_ADMIN_STANDARD_TEST_DSN="$DEX_STANDARD_ORDINARY_READER_TEST_DSN"
 export DEX_ORDINARY_ADMIN_STANDARD_TEST_DIR="$work"
 export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off
+if [ "${BITDX_STANDARD_WRITE_AUTHORITY_TEST:-0}" = 1 ]; then
+ treasury_password=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+ settlement_password=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+ "$pg/psql" -X -v ON_ERROR_STOP=1 -h "$work" -p "$port" -U bitdx_fixture_owner -d bitdx_standard_read_fixture   -v treasurypass="$treasury_password" -v settlementpass="$settlement_password" -f internal/repo/testdata/standard_v2_write_authority_fixture.sql >/dev/null
+ export DEX_STANDARD_V2_TREASURY_TEST_DSN="host=127.0.0.1 port=$port dbname=bitdx_standard_read_fixture user=bitdx_futures_v2_treasury_caller password=$treasury_password sslmode=verify-full sslrootcert=$work/server.crt"
+ export DEX_STANDARD_V2_SETTLEMENT_TEST_DSN="host=127.0.0.1 port=$port dbname=bitdx_standard_read_fixture user=bitdx_futures_v2_settlement_caller password=$settlement_password sslmode=verify-full sslrootcert=$work/server.crt"
+ go test -race -count=1 ./internal/repo -run '^Test(Native)?StandardV2WriteAuthority' -v
+fi
 go test -race -count=1 ./internal/repo ./internal/api ./cmd/server -run '^Test(Native)?StandardOrdinaryClearing' -v
