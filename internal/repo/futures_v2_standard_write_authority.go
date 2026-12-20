@@ -21,7 +21,7 @@ const (
 	standardTreasuryRole   = "bitdx_futures_v2_treasury_caller"
 	standardSettlementRole = "bitdx_futures_v2_settlement_caller"
 	standardTreasuryProc   = "bitdx_v2_authority.allocate_ordinary_treasury_v1(uuid,text,text,text,bigint,bigint)"
-	standardSettlementProc = "bitdx_v2_authority.apply_proven_settlement_v1(text,text,bigint,bigint,text,text)"
+	standardSettlementProc = "bitdx_v2_authority.apply_proven_settlement_v2(text,text,bigint,bigint,text,text,text,bytea,bytea)"
 )
 
 var (
@@ -127,7 +127,8 @@ func (s *standardV2AuthorityClient) begin(ctx context.Context, mode pgx.TxAccess
 	    AND (has_table_privilege(r.oid,t.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER') OR
 	         has_any_column_privilege(r.oid,t.oid,'INSERT,UPDATE') OR
 	         (NOT (ts.nspname=$2 AND t.relkind='v' AND (t.relname='write_grants_v1' OR
-	            ($5='ordinary-treasury' AND t.relname='ordinary_treasury_receipts_v1'))) AND
+	            ($5='ordinary-treasury' AND t.relname='ordinary_treasury_receipts_v1') OR
+	            ($5='settlement' AND t.relname IN ('settlement_writer_fences_v2','settlement_effect_receipts_v2')))) AND
 	          has_any_column_privilege(r.oid,t.oid,'SELECT'))))
 	FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
 	JOIN pg_catalog.pg_roles r ON r.rolname=current_user JOIN pg_catalog.pg_roles owner ON owner.oid=p.proowner
@@ -140,6 +141,8 @@ func (s *standardV2AuthorityClient) begin(ctx context.Context, mode pgx.TxAccess
 	views := []string{"write_grants_v1"}
 	if s.purpose == "ordinary-treasury" {
 		views = append(views, "ordinary_treasury_receipts_v1")
+	} else {
+		views = append(views, "settlement_writer_fences_v2", "settlement_effect_receipts_v2")
 	}
 	var n int
 	e = tx.QueryRow(ctx, `SELECT count(*) FROM pg_catalog.pg_class v JOIN pg_catalog.pg_namespace n ON v.relnamespace=n.oid
@@ -208,9 +211,9 @@ type StandardV2SettlementRelease struct {
 	OrderModes                      []string
 }
 
-// Verify gates a candidate contract and exact order lane. This is a read-only
-// check of independently published release/role/function proof, not a port
-// of the settlement writer and not an activation or routing decision.
+// Verify gates a candidate contract and exact order lane. This read-only
+// check is not a writer lease, proof of currently available funds, or an
+// activation or routing decision.
 func (s *StandardV2SettlementReleaseReader) Verify(ctx context.Context, symbol string, modes []string) (StandardV2SettlementRelease, error) {
 	if !s.client.symbols[symbol] || !validStandardV2OrderModes(modes) {
 		return StandardV2SettlementRelease{}, ErrStandardV2WriteInvalid

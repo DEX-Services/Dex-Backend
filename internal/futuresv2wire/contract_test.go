@@ -1,5 +1,3 @@
-//go:build bitdx_isolated_lab
-
 package futuresv2wire
 
 import (

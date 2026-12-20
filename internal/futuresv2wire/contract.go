@@ -1,6 +1,4 @@
-//go:build bitdx_isolated_lab
-
-// Package futuresv2wire defines the isolated V2 Futures wallet service ABI.
+// Package futuresv2wire defines the V2 Futures wallet transport contract.
 // Wallet commands reference authoritative, already persisted proof records.
 // The wire intentionally cannot carry arbitrary debits, credits or payouts.
 package futuresv2wire
