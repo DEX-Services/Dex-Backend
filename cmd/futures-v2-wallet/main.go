@@ -49,19 +49,25 @@ type recoveryConfig struct {
 	SignerPublicKeyFile string `json:"signerPublicKeyFile"`
 }
 
+type ownedAuthorityConfig struct {
+	Enabled         bool   `json:"enabled"`
+	DatabaseDSNFile string `json:"databaseDSNFile"`
+}
+
 type config struct {
-	Version         int             `json:"version"`
-	Enabled         bool            `json:"enabled"`
-	Listen          string          `json:"listen"`
-	ServerName      string          `json:"serverName"`
-	ServerURI       string          `json:"serverURI"`
-	CertificateFile string          `json:"certificateFile"`
-	PrivateKeyFile  string          `json:"privateKeyFile"`
-	ServerCAFile    string          `json:"serverCAFile"`
-	ClientCAFile    string          `json:"clientCAFile"`
-	DatabaseDSNFile string          `json:"databaseDSNFile"`
-	Grants          []grantConfig   `json:"grants"`
-	Recovery        *recoveryConfig `json:"recovery,omitempty"`
+	Version         int                   `json:"version"`
+	Enabled         bool                  `json:"enabled"`
+	Listen          string                `json:"listen"`
+	ServerName      string                `json:"serverName"`
+	ServerURI       string                `json:"serverURI"`
+	CertificateFile string                `json:"certificateFile"`
+	PrivateKeyFile  string                `json:"privateKeyFile"`
+	ServerCAFile    string                `json:"serverCAFile"`
+	ClientCAFile    string                `json:"clientCAFile"`
+	DatabaseDSNFile string                `json:"databaseDSNFile"`
+	Grants          []grantConfig         `json:"grants"`
+	Recovery        *recoveryConfig       `json:"recovery,omitempty"`
+	OwnedAuthority  *ownedAuthorityConfig `json:"ownedAuthority,omitempty"`
 }
 
 func main() {
@@ -102,6 +108,17 @@ func run(ctx context.Context, args []string, status io.Writer) error {
 		defer reader.Close()
 		mux := http.NewServeMux()
 		mux.Handle(api.StandardFuturesV2RecoveryPath, endpoint)
+		mux.Handle("/", handler)
+		handler = mux
+	}
+	if cfg.OwnedAuthority != nil && cfg.OwnedAuthority.Enabled {
+		client, endpoint, err := prepareOwnedAuthority(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		mux := http.NewServeMux()
+		mux.Handle(api.StandardFuturesV2OwnedPath, endpoint)
 		mux.Handle("/", handler)
 		handler = mux
 	}
@@ -259,6 +276,37 @@ func prepare(ctx context.Context, cfg config) (*repo.StandardV2SettlementRelease
 		}
 	}
 	return a, handler, tc, nil
+}
+
+func prepareOwnedAuthority(ctx context.Context, cfg config) (*repo.StandardV2OwnedAuthorityClient, http.Handler, error) {
+	bad := errors.New("Futures V2 private owned database authority is invalid")
+	dsn, err := databaseDSNForRole(cfg.OwnedAuthority.DatabaseDSNFile, repo.StandardV2OwnedRole)
+	if err != nil {
+		return nil, nil, bad
+	}
+	var names []string
+	var grants []api.StandardV2SettlementEndpointGrant
+	for _, g := range cfg.Grants {
+		names = append(names, g.Contract)
+		grants = append(grants, api.StandardV2SettlementEndpointGrant(g))
+	}
+	sort.Strings(names)
+	client, err := repo.NewStandardV2OwnedAuthorityClient(ctx, dsn, repo.StandardV2WriteScope{
+		ReleaseRef: cfg.Grants[0].ReleaseRef, Epoch: cfg.Grants[0].ReleaseEpoch, SymbolsCSV: strings.Join(names, ","),
+	})
+	if err != nil {
+		return nil, nil, bad
+	}
+	if err = client.Check(ctx); err != nil {
+		client.Close()
+		return nil, nil, bad
+	}
+	h, err := api.NewStandardV2OwnedEndpoint(grants, client.Dispatch)
+	if err != nil {
+		client.Close()
+		return nil, nil, bad
+	}
+	return client, h, nil
 }
 
 func prepareRecovery(ctx context.Context, cfg config) (*repo.StandardV2RecoveryReader, http.Handler, error) {

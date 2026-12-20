@@ -93,7 +93,21 @@ export DEX_CANONICAL_TREASURY_TEST_DSN="host=127.0.0.1 port=$port dbname=$dbname
 export DEX_CANONICAL_TREASURY_OWNER_DSN="host=$work port=$port dbname=$dbname user=bitdx_fixture_owner sslmode=disable"
 export DEX_CANONICAL_TREASURY_TEST_DIR="$work"
 export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off
-if [ "${BITDX_NATIVE_STANDARD_OWNED_AUTHORITY:-0}" = 1 ]; then
+if [ "${BITDX_NATIVE_STANDARD_OWNED_HTTP:-0}" = 1 ]; then
+ psql -f internal/repo/sql/futures_v2_ordinary_recovery_snapshot_v1.sql
+ psql -f internal/repo/sql/futures_v2_ordinary_owned_authority_v1.sql
+ psql -f internal/repo/sql/futures_v2_ordinary_owned_transport_v1.sql
+ psql -f internal/repo/testdata/standard_canonical_owned_authority_seed.sql
+ ownedpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+ psql -v ownedpass="$ownedpass" <<'SQL'
+CREATE ROLE bitdx_futures_v2_owned_caller LOGIN PASSWORD :'ownedpass';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_owned_caller;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.dispatch_ordinary_owned_v1(text,bigint,text,bigint,text,bytea,text,text,text,text,text,bigint,bytea,bytea)
+ TO bitdx_futures_v2_owned_caller;
+SQL
+ export DEX_CANONICAL_OWNED_HTTP_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_owned_caller password=$ownedpass sslmode=verify-full sslrootcert=$work/server.crt"
+ BITDX_NATIVE_STANDARD_OWNED_HTTP=1 go test -race -count=1 ./internal/api -run '^TestNativeCanonicalFuturesV2OwnedTransport$' -v
+elif [ "${BITDX_NATIVE_STANDARD_OWNED_AUTHORITY:-0}" = 1 ]; then
  psql -f internal/repo/sql/futures_v2_ordinary_recovery_snapshot_v1.sql
  psql -f internal/repo/sql/futures_v2_ordinary_owned_authority_v1.sql
  psql -f internal/repo/testdata/standard_canonical_owned_authority_native.sql

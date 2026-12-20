@@ -385,3 +385,13 @@ func TestNativePrivateWalletListener(t *testing.T) {
 	assertLedger(59_999_999, 40_000_001, 1)
 	t.Log("localhost standard listener: TLS identity and grant withdrawal fenced; restart receipt conserved 20.000001 BI2XUSD")
 }
+
+func TestPrivateOwnedAuthorityDefaultOffDoesNotReadCredentials(t *testing.T) {
+	conf := localFile(t, t.TempDir(), "disabled-owned.json",
+		[]byte(`{"version":1,"enabled":false,"ownedAuthority":{"enabled":true,"databaseDSNFile":"/nonexistent/owned-credentials"}}`))
+	var result bytes.Buffer
+	if err := run(context.Background(), []string{"serve", "-config", conf}, &result); err != nil ||
+		!strings.Contains(result.String(), "disabled") {
+		t.Fatalf("disabled listener consulted the owned authority: %q %v", result.String(), err)
+	}
+}

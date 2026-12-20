@@ -125,7 +125,11 @@ func NewStandardV2RecoveryReader(ctx context.Context, dsn string, scope Standard
 func (s *StandardV2RecoveryReader) Close() { s.pool.Close() }
 
 func (s *StandardV2RecoveryReader) begin(ctx context.Context) (pgx.Tx, error) {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, AccessMode: pgx.ReadOnly})
+	return beginStandardV2PrivateRole(ctx, s.pool, StandardV2RecoveryRole, standardV2RecoveryProc, pgx.ReadOnly)
+}
+
+func beginStandardV2PrivateRole(ctx context.Context, pool *pgxpool.Pool, role, procedure string, mode pgx.TxAccessMode) (pgx.Tx, error) {
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, AccessMode: mode})
 	if err != nil {
 		return nil, ErrStandardV2WriteUnavailable
 	}
@@ -148,7 +152,7 @@ func (s *StandardV2RecoveryReader) begin(ctx context.Context) (pgx.Tx, error) {
 	      AND (has_any_column_privilege(r.oid,c.oid,'SELECT,INSERT,UPDATE') OR has_table_privilege(r.oid,c.oid,'DELETE,TRUNCATE,TRIGGER')))
 	 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_roles owner ON owner.oid=p.proowner
 	 JOIN pg_roles r ON r.rolname=current_user WHERE p.oid=to_regprocedure($4)`,
-		StandardV2RecoveryRole, ordinaryStandardAuthority, standardWriteSchema, standardV2RecoveryProc).Scan(&ok)
+		role, ordinaryStandardAuthority, standardWriteSchema, procedure).Scan(&ok)
 	if err != nil || !ok {
 		_ = tx.Rollback(ctx)
 		return nil, ErrStandardV2WriteUnavailable
