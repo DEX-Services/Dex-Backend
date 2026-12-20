@@ -1,6 +1,6 @@
 # Ordinary V2 wallet hold and cancellation candidate
 
-The separate wallet-owner SQL under
+The wallet-owner SQL under
 `internal/repo/sql/futures_v2_ordinary_order_holds_v1.sql` implements two
 custody primitives for ordinary isolated crypto Futures Limit GTC, excluding
 BI2X. It is not installed by any service. It grants no caller/write endpoint,
@@ -31,14 +31,37 @@ new, disposable PostgreSQL database.
   account/order, and its current version. It releases only the order's
   remaining holds, preserving position collateral and cumulative filled
   quantity. Separate reserve and cancel receipts and balance deltas are sealed
-  atomically. The occurrence (position opening) must come from a separately
-  authoritative execution path; reserve/cancel do not synthesize a fill.
+  atomically. The occurrence (position opening) comes from a separately
+  authoritative execution transaction; reserve/cancel do not synthesize a fill.
 - Exact sealed replays do not write money again. The authority checks the
   active release, writer identity and token digest under DB lock; a deferred
   DB-clock check protects the actual commit. A newer writer generation requires
   a new fence token. Absent or expired authority does not admit a replay.
   The outer canonical procedure must hold success until SQL Commit confirms;
   the internal helper's result is not by itself a committed receipt.
+
+## Narrow opening fill candidate
+
+The companion SQL `internal/repo/sql/futures_v2_ordinary_opening_fill_v1.sql`
+consumes exact, independently provisioned two-order fill evidence under the
+same wallet-owned lease. Both legs must be ordinary **openings** on fully
+backed owned orders, with both current versions and cumulative fills, distinct
+accounts, execution inside the owned limits and at the resting maker's limit,
+and policy maker and taker execution rates exactly zero on both legs. Actual
+fill price and quantity determine entry risk and fee reserve; a leg and its
+remainder may not consume more than its own holds. It creates two true owned
+position holds, updates both orders, reconciles each aggregate custody balance
+and seals the immutable receipt/outbox in one transaction. No cash changes
+owners and no opening execution fee is collected in this narrow scope.
+
+No API or matcher can invoke it by installing these files. Neither opening
+trading nor custody enrollment should be enabled without fully supported and
+verified close/exit and recovery paths. This candidate is **not a complete
+trading lane**: it does not process standard fee-bearing opens, reductions or
+closing P&L, nor use or allocate any prefunded ordinary clearing balance.
+Independent proof provenance and the production release manifest are not
+provided by these primitives; the fixture deposits synthetic approval records,
+not synthetic post-fill wallet inventory.
 
 ## Required operator evidence, not provided by installing SQL
 
@@ -77,6 +100,10 @@ Tests cover exact hold, cash/position reconciliation, denied legacy writes,
 preservation of other accounts and Spot, two distinct contending reservations
 for one wallet with one durable winner, actual transaction Commit failure when
 the writer's lease expires, original receipts after a PostgreSQL restart and
-changed/replayed command parity. The cancel comparison uses a synthetic,
-wallet-owner-prepared inventory **after** a representative half fill; at this
-checkpoint the fixture does not run a canonical opening trade.
+changed/replayed command parity. The half-fill comparison now invokes the
+wallet execution procedure using two actual reserved orders. One BUY is half
+filled, the SELL fills, the cancel releases only the BUY remainder, both
+position holds remain unchanged and one committed outbox record survives.
+A stale SELL version on the second leg rolls back the BUY leg as well. Test
+identities, funds and independent proof are synthetic; no real matcher
+publication, customer flow or supported closing policy is implied.

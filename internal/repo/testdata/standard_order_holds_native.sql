@@ -20,6 +20,7 @@ VALUES('local-release',11,'BTC-BI2XUSD','fixture-writer',7,sha256('opaque-local-
 SELECT bitdx_v2_authority.enroll_ordinary_hold_wallet_v1('fixture-alice','local-release',11,'local-drained-account-proof-a');
 SELECT bitdx_v2_authority.enroll_ordinary_hold_wallet_v1('fixture-bob','local-release',11,'local-drained-account-proof-b');
 SELECT bitdx_v2_authority.enroll_ordinary_hold_wallet_v1('fixture-race','local-release',11,'local-drained-account-proof-r');
+SELECT bitdx_v2_authority.enroll_ordinary_hold_wallet_v1('fixture-seller','local-release',11,'local-drained-account-proof-s');
 DO $$
 BEGIN
  BEGIN
@@ -73,6 +74,19 @@ BEGIN
 END $$;
 SELECT fixture.assert_true(NOT EXISTS (SELECT FROM bitdx_v2_authority.ordinary_order_holds_v1), 'failed requests did not create holds');
 SELECT fixture.assert_true((fixture.effect('reserve-pass')->>'version')::int=1, 'fresh native reserve recorded');
+INSERT INTO fixture.inputs(id,wire)
+SELECT 'reserve-seller',convert_to(jsonb_build_object('version',2,'kind','reserve','effectId','reserve-seller',
+ 'symbol','BTC-BI2XUSD','orderId','seller-a','userId','fixture-seller','policyId','signed-policy-seller',
+ 'qtyRaw',200000000,'limitPriceRaw',10000000000,'maxPriceRaw',10000000000,'leverage',10,'side','SHORT',
+ 'timeInForce','GTC','riskRaw',20000000,'feeRaw',4000000)::text,'UTF8');
+INSERT INTO bitdx_v2_authority.ordinary_hold_intents_v1
+ (effect_id,release_ref,release_epoch,symbol,user_id,order_id,action,expected_version,command_digest,expires_at,source_ref,
+  policy_id,qty_raw,limit_raw,ceiling_raw,leverage,side,max_leverage,maker_rate,taker_rate,reserve_rate,maintenance_rate)
+SELECT id,'local-release',11,'BTC-BI2XUSD','fixture-seller','seller-a','reserve',0,sha256(wire),
+ clock_timestamp()+interval '30 minutes','fixture-proof-reserve-seller','signed-policy-seller',
+ 200000000,10000000000,10000000000,10,'SHORT',50,0,0,2000000,500000
+FROM fixture.inputs WHERE id='reserve-seller';
+SELECT fixture.assert_true((fixture.effect('reserve-seller')->>'version')::int=1, 'opposing seller reserve recorded');
 COMMIT;
 SELECT fixture.assert_true("BI2XUSD"=100000000 AND "BI2XUSD_locked"=48000000,'funded reserve locked 48 BI2XUSD without debiting total')
 FROM public.user_balances WHERE user_id='fixture-alice' AND market_type='FUTURES';
@@ -102,14 +116,64 @@ END $$;
 RESET ROLE;
 SET ROLE bitdx_futures_v2_wallet_authority;
 
--- Seed the exact resulting inventory of an already-booked partial fill under
--- owner control. No execute adapter or real order is claimed by this fixture.
-BEGIN;
-UPDATE bitdx_v2_authority.ordinary_order_holds_v1
- SET version=2,remaining_qty=200000000,filled_qty=200000000,risk_raw=20000000,fee_raw=4000000 WHERE order_id='order-a';
-INSERT INTO bitdx_v2_authority.ordinary_position_holds_v1
- VALUES('fixture-lot','fixture-alice','local-release',11,'BTC-BI2XUSD','order-a',24000000);
+-- Only the independent joint proof is provisioned. The wallet operation
+-- itself must consume both orders and construct the two genuine position holds.
+INSERT INTO fixture.inputs(id,wire)
+SELECT 'book-'||repeat(prefix,64),convert_to(jsonb_build_object('version',2,'kind','execute',
+'effectId','book-'||repeat(prefix,64),'symbol','BTC-BI2XUSD','evidenceId',evidence)::text,'UTF8')
+FROM (VALUES ('1','proof-native-half-fill'),('2','proof-native-stale-second-leg'),
+             ('3','proof-native-price-disagrees'),('4','proof-does-not-exist')) p(prefix,evidence);
+INSERT INTO bitdx_v2_authority.ordinary_opening_fill_proofs_v1
+ (evidence_id,effect_id,release_ref,release_epoch,symbol,writer_id,writer_generation,trade_id,candidate_digest,command_digest,
+ buyer_order_id,buyer_user_id,buyer_version,buyer_filled_before,seller_order_id,seller_user_id,seller_version,seller_filled_before,
+ maker_order_id,taker_order_id,qty_raw,price_raw,executed_at_rfc3339,expires_at,source_ref)
+SELECT convert_from(x.wire,'UTF8')::jsonb->>'evidenceId',x.id,'local-release',11,'BTC-BI2XUSD','fixture-writer',7,
+ 'native-trade-'||f.prefix,sha256(convert_to('candidate-for-'||f.prefix,'UTF8')),sha256(x.wire),
+ 'order-a','fixture-alice',1,0,'seller-a','fixture-seller',f.seller_version,0,'order-a','seller-a',
+ 200000000,f.trade_price,to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+ clock_timestamp()+interval '30 minutes','native-independent-proof-'||f.prefix
+FROM fixture.inputs x JOIN (VALUES ('1',1,10000000000),('2',2,10000000000),('3',1,10100000000)) f(prefix,seller_version,trade_price)
+  ON x.id='book-'||repeat(f.prefix,64);
+RESET ROLE;
+SET ROLE bitdx_futures_v2_wallet_authority;
+CREATE FUNCTION fixture.fill(prefix text) RETURNS jsonb LANGUAGE sql
+ SET search_path=pg_catalog, fixture, pg_temp AS $$
+ SELECT bitdx_v2_authority.apply_ordinary_opening_fill_v1('local-release',11,'BTC-BI2XUSD',7,'fixture-writer',id,wire,token)
+ FROM fixture.inputs WHERE id='book-'||repeat(prefix,64)
+$$;
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+DO $$
+BEGIN
+ BEGIN
+ PERFORM fixture.fill('2'); RAISE EXCEPTION 'mismatched seller version was filled';
+ EXCEPTION WHEN SQLSTATE 'P8701' THEN RAISE NOTICE 'PASS: stale second-leg CAS rolled back first leg too'; END;
+ BEGIN
+ PERFORM fixture.fill('3'); RAISE EXCEPTION 'out-of-limit fill was applied';
+ EXCEPTION WHEN SQLSTATE 'P8701' THEN RAISE NOTICE 'PASS: fill price outside owned order limit rejected'; END;
+ BEGIN
+ PERFORM fixture.fill('4'); RAISE EXCEPTION 'fill with no joint proof was applied';
+ EXCEPTION WHEN SQLSTATE 'P8701' THEN RAISE NOTICE 'PASS: fill with no authoritative proof rejected'; END;
+END $$;
+SELECT fixture.assert_true((SELECT count(*) FROM bitdx_v2_authority.ordinary_position_holds_v1)=0
+ AND EXISTS(SELECT FROM bitdx_v2_authority.ordinary_order_holds_v1 WHERE order_id='order-a' AND version=1 AND filled_qty=0)
+ AND EXISTS(SELECT FROM bitdx_v2_authority.ordinary_order_holds_v1 WHERE order_id='seller-a' AND version=1 AND filled_qty=0),
+ 'failed joint matches left both original orders and cash untouched');
+SELECT fixture.assert_true((fixture.fill('1')->>'evidenceId')='proof-native-half-fill',
+ 'native audited 2-unit opening fill applied to BUY and SELL');
 COMMIT;
+SELECT fixture.assert_true(
+ EXISTS(SELECT FROM bitdx_v2_authority.ordinary_order_holds_v1 WHERE order_id='order-a'
+        AND version=2 AND state='OPEN' AND remaining_qty=200000000 AND filled_qty=200000000 AND risk_raw=20000000 AND fee_raw=4000000)
+ AND EXISTS(SELECT FROM bitdx_v2_authority.ordinary_order_holds_v1 WHERE order_id='seller-a'
+        AND version=2 AND state='FILLED' AND remaining_qty=0 AND filled_qty=200000000 AND risk_raw=0 AND fee_raw=0)
+ AND (SELECT count(*) FROM bitdx_v2_authority.ordinary_position_holds_v1
+  WHERE fill_evidence_id='proof-native-half-fill' AND qty_raw=200000000 AND position_locked_raw=24000000)=2
+ AND (SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fill_outbox_v1 WHERE evidence_id='proof-native-half-fill')=1,
+ 'half filled BUY, fully filled SELL, two owned positions locked 24 each and one immutable outbox');
+SELECT fixture.assert_true(buyer_total=100000000 AND buyer_locked_before=48000000 AND buyer_locked_after=48000000
+ AND seller_total=100000000 AND seller_locked_before=24000000 AND seller_locked_after=24000000,
+ 'both cash totals conserved and pre-funded collateral reclassified, not minted')
+FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1 WHERE evidence_id='proof-native-half-fill';
 BEGIN ISOLATION LEVEL SERIALIZABLE;
 DO $$
 BEGIN
@@ -124,7 +188,7 @@ SELECT fixture.assert_true((fixture.effect('cancel-pass')->>'version')::int=3,'c
 COMMIT;
 SELECT fixture.assert_true("BI2XUSD"=100000000 AND "BI2XUSD_locked"=24000000,'cancel released only remaining 24; position 24 retained')
  FROM public.user_balances WHERE user_id='fixture-alice' AND market_type='FUTURES';
-SELECT fixture.assert_true((SELECT count(*) FROM bitdx_v2_authority.ordinary_hold_receipts_v1)=2
+SELECT fixture.assert_true((SELECT count(*) FROM bitdx_v2_authority.ordinary_hold_receipts_v1 WHERE user_id='fixture-alice')=2
  AND EXISTS(SELECT FROM bitdx_v2_authority.ordinary_hold_receipts_v1 WHERE effect_id='cancel-pass'
             AND locked_before=48000000 AND locked_after=24000000),'exact two immutable reconciled receipts');
 RESET ROLE;

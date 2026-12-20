@@ -42,9 +42,10 @@ GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_hold_fixture_caller;
 INSERT INTO public.user_balances(user_id,market_type,"BI2XUSD","BI2XUSD_locked") VALUES
 ('fixture-alice','FUTURES',100000000,0),('fixture-alice','SPOT',7000000,0),
 ('fixture-bob','FUTURES',1000000,0),('fixture-legacy','FUTURES',9000000,100),
-('fixture-race','FUTURES',70000000,0);
+('fixture-race','FUTURES',70000000,0),('fixture-seller','FUTURES',100000000,0);
 SQL
 psql -f internal/repo/sql/futures_v2_ordinary_order_holds_v1.sql
+psql -f internal/repo/sql/futures_v2_ordinary_opening_fill_v1.sql
 psql -f internal/repo/testdata/standard_order_holds_native.sql
 # Failed COMMIT must exit psql and leave no intermediate cash or receipt changes.
 if psql >"$work/late.log" 2>&1 <<'SQL'
