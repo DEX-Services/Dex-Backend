@@ -93,6 +93,36 @@ export DEX_CANONICAL_TREASURY_TEST_DSN="host=127.0.0.1 port=$port dbname=$dbname
 export DEX_CANONICAL_TREASURY_OWNER_DSN="host=$work port=$port dbname=$dbname user=bitdx_fixture_owner sslmode=disable"
 export DEX_CANONICAL_TREASURY_TEST_DIR="$work"
 export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off
+run_publication_http() {
+ psql -f internal/repo/sql/futures_v2_ordinary_publication_journal_v1.sql
+ psql -f internal/repo/sql/futures_v2_ordinary_publication_transport_v1.sql
+ pubpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+ psql -v publisher_password="$pubpass" -f internal/repo/testdata/standard_canonical_publication_journal_setup.sql
+ psql -v pubpass="$pubpass" <<'SQL'
+CREATE ROLE bitdx_futures_v2_publication_caller LOGIN PASSWORD :'pubpass';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_publication_caller;
+GRANT EXECUTE ON FUNCTION
+ bitdx_v2_authority.dispatch_ordinary_publication_v1(text,bigint,text,text,bigint,bytea,text,bigint,text,bytea,text,bytea)
+ TO bitdx_futures_v2_publication_caller;
+SET ROLE bitdx_futures_v2_wallet_authority;
+UPDATE bitdx_v2_authority.ordinary_publication_grants_v1 SET publisher_role='bitdx_futures_v2_publication_caller',
+ grant_epoch=2,grant_digest=sha256('fixture-publication-native-token-02'::bytea),approval_ref='native-publication-fixture-2',
+ expires_at=clock_timestamp()+interval '5 minutes' WHERE symbol='BTC-BI2XUSD';
+SQL
+ export DEX_CANONICAL_PUBLICATION_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_publication_caller password=$pubpass sslmode=verify-full sslrootcert=$work/server.crt"
+ go test -race -count=1 ./internal/api -run '^TestNativeCanonicalFuturesV2PublicationTransport$' -v
+}
+if [ "${BITDX_NATIVE_COMBINED_GATEWAY_KAFKA:-0}" = 1 ]; then
+ [ "${BITDX_NATIVE_STANDARD_OWNED_HTTP:-0}" = 1 ] &&
+ [ -n "${BITDX_NATIVE_OWNED_MATCHER_PROBE:-}" ] &&
+ [ -n "${BITDX_NATIVE_PUBLICATION_MATCHER_PROBE:-}" ] &&
+ [ -n "${BITDX_NATIVE_PUBLICATION_OVERLAY:-}" ] &&
+ [ -n "${BITDX_KAFKA_COMBINED_FIXTURE:-}" ] || {
+  echo 'combined fixture requires owned matcher, journal matcher, and isolated Kafka probes' >&2
+  exit 2
+ }
+ export BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF=1
+fi
 if [ "${BITDX_NATIVE_STANDARD_OWNED_HTTP:-0}" = 1 ]; then
  psql -f internal/repo/sql/futures_v2_ordinary_recovery_snapshot_v1.sql
  psql -f internal/repo/sql/futures_v2_ordinary_owned_authority_v1.sql
@@ -106,7 +136,36 @@ GRANT EXECUTE ON FUNCTION bitdx_v2_authority.dispatch_ordinary_owned_v1(text,big
  TO bitdx_futures_v2_owned_caller;
 SQL
  export DEX_CANONICAL_OWNED_HTTP_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_owned_caller password=$ownedpass sslmode=verify-full sslrootcert=$work/server.crt"
+ if [ "${BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF:-0}" = 1 ]; then
+  psql -f internal/repo/sql/futures_v2_ordinary_gateway_issuer_v1.sql
+  issuerpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+  psql -v issuerpass="$issuerpass" <<'SQL'
+CREATE ROLE bitdx_futures_v2_gateway_issuer LOGIN PASSWORD :'issuerpass';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_gateway_issuer;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.issue_ordinary_gateway_ticket_v1(text,bigint,text,text,text,bigint,text,text,text,bytea,bytea)
+ TO bitdx_futures_v2_gateway_issuer;
+SET ROLE bitdx_futures_v2_wallet_authority;
+INSERT INTO bitdx_v2_authority.ordinary_gateway_issuer_grants_v1
+ VALUES('canonical-fixture-release',11,'BTC-BI2XUSD','bitdx_futures_v2_gateway_issuer',
+  'fixture-independent-issuer','fixture-pinned-crypto-key','fixture-consent-signer','fixture-gateway-handoff-scope',1,250000000,true,
+  clock_timestamp()+interval '5 minutes');
+SQL
+  export DEX_CANONICAL_GATEWAY_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_gateway_issuer password=$issuerpass sslmode=verify-full sslrootcert=$work/server.crt"
+ fi
  BITDX_NATIVE_STANDARD_OWNED_HTTP=1 go test -race -count=1 ./internal/api -run '^TestNativeCanonicalFuturesV2OwnedTransport$' -v
+ if [ "${BITDX_NATIVE_COMBINED_GATEWAY_KAFKA:-0}" = 1 ]; then
+  # The native matcher test retired the old fixture writer during replay.
+  # Open only a fresh fence for this same synthetic release, no trade lane.
+  psql <<'SQL'
+SET ROLE bitdx_futures_v2_wallet_authority;
+UPDATE bitdx_v2_authority.ordinary_hold_leases_v1
+ SET generation=16,token_digest=sha256('fixture-final-same-scope-publication-fence'::bytea),active=true,
+  lease_expires_at=clock_timestamp()+interval '5 minutes' WHERE symbol='BTC-BI2XUSD';
+SQL
+  export BITDX_NATIVE_STANDARD_PUBLICATION_HTTP=1
+  export BITDX_NATIVE_COMBINED_WALLET_TOKEN=fixture-final-same-scope-publication-fence
+  GOFLAGS="-overlay=$BITDX_NATIVE_PUBLICATION_OVERLAY" run_publication_http
+ fi
 elif [ "${BITDX_NATIVE_STANDARD_GATEWAY_ISSUER:-0}" = 1 ]; then
  psql -f internal/repo/sql/futures_v2_ordinary_recovery_snapshot_v1.sql
  psql -f internal/repo/sql/futures_v2_ordinary_owned_authority_v1.sql
@@ -137,23 +196,7 @@ elif [ "${BITDX_NATIVE_STANDARD_OWNED_AUTHORITY:-0}" = 1 ] || [ "${BITDX_NATIVE_
  psql -f internal/repo/sql/futures_v2_ordinary_owned_authority_v1.sql
  psql -f internal/repo/testdata/standard_canonical_owned_authority_native.sql
  if [ "${BITDX_NATIVE_STANDARD_PUBLICATION_HTTP:-0}" = 1 ]; then
-  psql -f internal/repo/sql/futures_v2_ordinary_publication_journal_v1.sql
-  psql -f internal/repo/sql/futures_v2_ordinary_publication_transport_v1.sql
-  pubpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
-  psql -v publisher_password="$pubpass" -f internal/repo/testdata/standard_canonical_publication_journal_setup.sql
-  psql -v pubpass="$pubpass" <<'SQL'
-CREATE ROLE bitdx_futures_v2_publication_caller LOGIN PASSWORD :'pubpass';
-GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_publication_caller;
-GRANT EXECUTE ON FUNCTION
- bitdx_v2_authority.dispatch_ordinary_publication_v1(text,bigint,text,text,bigint,bytea,text,bigint,text,bytea,text,bytea)
- TO bitdx_futures_v2_publication_caller;
-SET ROLE bitdx_futures_v2_wallet_authority;
-UPDATE bitdx_v2_authority.ordinary_publication_grants_v1 SET publisher_role='bitdx_futures_v2_publication_caller',
- grant_epoch=2,grant_digest=sha256('fixture-publication-native-token-02'::bytea),approval_ref='native-publication-fixture-2',
- expires_at=clock_timestamp()+interval '5 minutes' WHERE symbol='BTC-BI2XUSD';
-SQL
-  export DEX_CANONICAL_PUBLICATION_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_publication_caller password=$pubpass sslmode=verify-full sslrootcert=$work/server.crt"
-  go test -race -count=1 ./internal/api -run '^TestNativeCanonicalFuturesV2PublicationTransport$' -v
+  run_publication_http
  fi
  if [ "${BITDX_NATIVE_STANDARD_PUBLICATION:-0}" = 1 ]; then
   psql -f internal/repo/sql/futures_v2_ordinary_publication_journal_v1.sql

@@ -12,7 +12,10 @@ INSERT INTO bitdx_v2_authority.ordinary_publication_grants_v1
   'fixture-only-independently-approved-publisher-1',clock_timestamp()+interval '5 minutes',true);
 DO $$ DECLARE r bitdx_v2_authority.ordinary_opening_fill_receipts_v1%ROWTYPE; offset_no bigint;
 BEGIN
- SELECT * INTO STRICT r FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1 WHERE trade_id='owned-canonical-trade';
+ -- These isolated runners must contribute exactly one committed opening;
+ -- use its real identity, never substitute the old SQL fixture trade ID.
+ SELECT * INTO STRICT r FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1
+  WHERE release_ref='canonical-fixture-release' AND release_epoch=11 AND symbol='BTC-BI2XUSD';
  BEGIN
   PERFORM bitdx_v2_authority.stage_ordinary_publication_v1(r.release_ref,r.release_epoch,'ETH-BI2XUSD',r.effect_id,r.command_digest);
   RAISE EXCEPTION 'wrong market staged';

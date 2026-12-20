@@ -134,11 +134,23 @@ func TestNativeCanonicalFuturesV2PublicationTransport(t *testing.T) {
 	request(s, read, 2, token, http.Header{"Authorization": {"Bearer public-browser"}}, 401)
 	request(s, read, 2, token, http.Header{"X-BitDx-Writer": {"fixture-writer"}}, 401)
 
+	expectedTrade := "owned-canonical-trade"
+	if os.Getenv("BITDX_NATIVE_COMBINED_GATEWAY_KAFKA") == "1" {
+		if e := admin.QueryRow(ctx, `SELECT r.trade_id FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1 r
+		  JOIN bitdx_v2_authority.ordinary_gateway_issues_v1 a ON a.order_id=(SELECT p.buyer_order_id
+		    FROM bitdx_v2_authority.ordinary_opening_fill_proofs_v1 p WHERE p.effect_id=r.effect_id)
+		  JOIN bitdx_v2_authority.ordinary_gateway_issues_v1 b ON b.order_id=(SELECT p.seller_order_id
+		    FROM bitdx_v2_authority.ordinary_opening_fill_proofs_v1 p WHERE p.effect_id=r.effect_id)
+		  WHERE r.symbol=$1 AND r.release_ref=$2 AND a.intent_id='fixture-gateway-maker' AND b.intent_id='fixture-gateway-taker'`, symbol, release).
+			Scan(&expectedTrade); e != nil || expectedTrade == "owned-canonical-trade" {
+			t.Fatal("publication fixture lacks the same wallet effect from both issued signed-consent orders", e)
+		}
+	}
 	got := request(s, read, 2, token, nil, 200)
 	event, e := hex.DecodeString(got.EventHex)
 	hash := sha256.Sum256(event)
 	if e != nil || got.Cursor == nil || *got.Cursor != 0 || got.DispatchNo != 1 || got.EventDigest != hex.EncodeToString(hash[:]) ||
-		got.Destination != dest || !bytes.Contains(event, []byte("owned-canonical-trade")) {
+		got.Destination != dest || !bytes.Contains(event, []byte(expectedTrade)) {
 		t.Fatal("private publication response did not attest exact canonical event bytes")
 	}
 	att := sha256.Sum256([]byte("fixture-native-tls-publication-attestation"))

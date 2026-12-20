@@ -75,6 +75,11 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
+		if os.Getenv("BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF") == "1" {
+			mx = nativeGatewayOwnedRoute(t, admin, mx, StandardV2SettlementEndpointGrant{
+				Contract: symbol, Writer: writer, ClientURI: wantURI, ReleaseRef: release, ReleaseEpoch: ep,
+			})
+		}
 		f := newNativeSettlementInteropTLS(t, uri)
 		s := httptest.NewUnstartedServer(mx)
 		s.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: f.ca, Certificates: []tls.Certificate{f.server}}
@@ -130,9 +135,26 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 		}
 		return r
 	}
-	tkt := func(id string) string { return "native-owned-gateway-ticket-" + id }
+	tickets := map[string]string{}
+	tkt := func(id string) string {
+		if ticket, ok := tickets[id]; ok {
+			return ticket
+		}
+		return "native-owned-gateway-ticket-" + id
+	}
 	maker := get("approve-maker-a", "buyer-a-0001")
 	taker := get("approve-taker", "seller-0001")
+	var handoffCheckpoint nativeGatewaySignedSnapshot
+	if os.Getenv("BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF") == "1" {
+		maker, taker, tickets = nativeGatewaySignedHandoff(t, ctx, admin, o)
+		handoffCheckpoint = nativeGatewayHandoffSnapshot(t, ctx, admin, StandardV2SettlementEndpointGrant{
+			Contract: symbol, Writer: writer, ClientURI: uri, ReleaseRef: release, ReleaseEpoch: ep,
+		}, gen)
+		if len(handoffCheckpoint.Snapshot) == 0 || len(handoffCheckpoint.Manifest) == 0 || len(handoffCheckpoint.Signature) == 0 ||
+			len(handoffCheckpoint.SignerPubKey) == 0 {
+			t.Fatal("missing independent canonical signed state for native held-lane handoff")
+		}
+	}
 	wrongScope := maker
 	wrongScope.Symbol = "ETH-BI2XUSD"
 	other, otherClient := server("spiffe://fixture.local/other-workload")
@@ -201,19 +223,28 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	use(srv, client, req, "", gen, nil, 409)
 	// The role-guarded proof route did not execute the fill. Exercise the
 	// existing canonical wallet as the fixture's independent effect owner.
-	tx, e := admin.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer tx.Rollback(ctx)
-	lease := sha256.Sum256([]byte(token))
-	wire, _ := json.Marshal(w.Command{Version: 2, Kind: "execute", EffectID: p.EffectID, Symbol: symbol, EvidenceID: p.EvidenceID})
-	if _, e = tx.Exec(ctx, `SELECT bitdx_v2_authority.apply_ordinary_opening_fill_v1($1,$2,$3,$4,$5,$6,$7,$8)`,
-		release, ep, symbol, gen, writer, p.EffectID, wire, lease[:]); e != nil {
-		t.Fatal(e)
-	}
-	if e = tx.Commit(ctx); e != nil {
-		t.Fatal(e)
+	if os.Getenv("BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF") == "1" {
+		cmd := w.Command{Version: 2, Kind: "execute", EffectID: p.EffectID, Symbol: symbol, EvidenceID: p.EvidenceID}
+		initial := nativeGatewayFixtureExecute(t, ctx, client, srv.URL, writer, token, gen, cmd)
+		exact := nativeGatewayFixtureExecute(t, ctx, client, srv.URL, writer, token, gen, cmd)
+		if !exact.Replayed || exact.EffectID != initial.EffectID || exact.CommandDigest != initial.CommandDigest || exact.WriterEpoch != initial.WriterEpoch {
+			t.Fatal("same native settlement did not return its original exact receipt")
+		}
+	} else {
+		tx, e := admin.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer tx.Rollback(ctx)
+		lease := sha256.Sum256([]byte(token))
+		wire, _ := json.Marshal(w.Command{Version: 2, Kind: "execute", EffectID: p.EffectID, Symbol: symbol, EvidenceID: p.EvidenceID})
+		if _, e = tx.Exec(ctx, `SELECT bitdx_v2_authority.apply_ordinary_opening_fill_v1($1,$2,$3,$4,$5,$6,$7,$8)`,
+			release, ep, symbol, gen, writer, p.EffectID, wire, lease[:]); e != nil {
+			t.Fatal(e)
+		}
+		if e = tx.Commit(ctx); e != nil {
+			t.Fatal(e)
+		}
 	}
 	if got := use(srv, client, seal(taker, 2), "", gen, nil, 200); got.Outcome != "FILLED" {
 		t.Fatal("taker seal not canonical")

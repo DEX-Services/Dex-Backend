@@ -72,3 +72,24 @@ account/key, cap violation and revoked SQL grants fail. Exact replay preserves
 the original ticket and approval; terminal consent revocation or expiry at
 actual COMMIT gives no orphan reserve or returned ticket. No production
 authority, credentials, balances, public route or broker took part.
+
+
+## Signed consent → private owned wallet handoff
+
+`BITDX_NATIVE_STANDARD_OWNED_HTTP=1` with
+`BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF=1` selects an additional fixture:
+a separately generated test consent signer is pinned by the test-only
+verifier, and both exact signed account intents are verified before they
+are staged. Wrong signer, borrower account and altered signed quantity are
+rejected. The standard issuer produces the exact maker and taker input for
+the native mTLS endpoint without placing anything. The test then uses those
+tickets, applies the exact proof through the authenticated isolated settlement
+endpoint and checks one audit and exact replay. The initial held lane can
+use independently signed empty canonical SQL bytes, not matcher-created
+custody.
+
+The optional same-lineage composition accepts external matcher and isolated
+Kafka probe overlays only in the disposable runner. It stages the sole actual
+committed wallet effect for the two issued order IDs, never the prior fixed
+SQL-only fixture trade. These are operator-purpose test hooks, not public
+routes or activation of an actual production normal order permission.
