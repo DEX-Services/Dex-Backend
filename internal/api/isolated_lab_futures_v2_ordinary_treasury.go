@@ -73,7 +73,7 @@ func RegisterIsolatedLabFuturesV2OrdinaryTreasury(mux *http.ServeMux, session *S
 			out.WriteHeader(http.StatusNoContent)
 			return
 		}
-		actor, ok := authenticateIsolatedLabSuperAdmin(out, r, session, roles)
+		actor, ok := authenticateOrdinaryClearingSuperAdmin(out, r, session, roles)
 		if !ok {
 			return
 		}

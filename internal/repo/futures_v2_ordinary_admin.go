@@ -5,24 +5,9 @@ package repo
 import (
 	"context"
 	"math"
-	"time"
 
 	w "github.com/dex/dex-backend/internal/futuresv2wire"
 )
-
-// OrdinaryClearingAdminSnapshot deliberately contains no account identity,
-// organization/customer information, or allocation references. Values are
-// raw wallet atoms; this reader does not mutate funding or batch settlement.
-type OrdinaryClearingAdminSnapshot struct {
-	Symbol                               string
-	Configured                           bool
-	InitialRaw, RemainingRaw, SurplusRaw int64
-	// Cumulative amounts are decimal integers, which may exceed int64.
-	TotalAdvancedRaw, TotalRepaidRaw string
-	LastActivityAt                   *time.Time
-}
-
-const MaxOrdinaryClearingAdminSymbols = 32
 
 func (s *FuturesV2Store) OrdinaryClearingAdminSnapshots(ctx context.Context, symbols []string) ([]OrdinaryClearingAdminSnapshot, error) {
 	if len(symbols) == 0 || len(symbols) > MaxOrdinaryClearingAdminSymbols {

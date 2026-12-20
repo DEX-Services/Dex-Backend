@@ -254,6 +254,26 @@ func main() {
 	mux.HandleFunc("/auth/me", srv.Me)
 	mux.HandleFunc("/admin/login", adminSrv.Login)
 	mux.HandleFunc("/admin/dashboard", adminSrv.Dashboard)
+	ordinaryRead := api.StandardOrdinaryClearingAdminConfig{
+		Enabled:    os.Getenv("FUTURES_V2_ORDINARY_CLEARING_ADMIN_READ_ENABLED") == "true",
+		SymbolsCSV: os.Getenv("FUTURES_V2_ORDINARY_CLEARING_ADMIN_READ_SYMBOLS"),
+		Origin:     os.Getenv("FUTURES_V2_ORDINARY_CLEARING_ADMIN_READ_ORIGIN"),
+	}
+	if ordinaryRead.Enabled && api.StandardOrdinaryClearingAdminOrigin(ordinaryRead.Origin) {
+		reader, readErr := repo.NewStandardOrdinaryClearingReader(ctx,
+			os.Getenv("FUTURES_V2_ORDINARY_CLEARING_ADMIN_READ_DSN"),
+			ordinaryRead.SymbolsCSV, os.Getenv("FUTURES_V2_ORDINARY_CLEARING_ADMIN_RELEASE_REF"))
+		if readErr != nil {
+			slog.Warn("standard ordinary clearing admin read configuration unavailable")
+		} else {
+			ordinaryRead.Reader = reader
+			defer reader.Close()
+		}
+	}
+	if err := api.RegisterStandardOrdinaryClearingAdmin(mux, adminSrv, ordinaryRead); err != nil {
+		slog.Warn("standard ordinary clearing admin read registration unavailable")
+	}
+
 	mux.HandleFunc("/admin/profile", adminSrv.Profile)
 	mux.HandleFunc("/admin/p2p/appeals", adminSrv.P2PAppeals)
 	mux.HandleFunc("/admin/p2p/prices", adminSrv.P2PPrices)
