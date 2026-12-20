@@ -207,6 +207,13 @@ func (s *FuturesV2Store) execute(ctx context.Context, tx pgx.Tx, c w.Command, r 
 		(m.MakerSide != "BUY" && m.MakerSide != "SELL") {
 		return w.ErrInvalid
 	}
+	gate, e := f2WindowRisk(ctx, tx, c.Symbol)
+	if e != nil {
+		return e
+	}
+	if gate.Restricted && (!m.BuyReduce || !m.SellReduce) {
+		return w.ErrConflict
+	}
 	forced := m.Mode == "bankruptcy-adl"
 	if forced {
 		if !m.BuyReduce || !m.SellReduce || !m.NormalExecutionExhausted ||

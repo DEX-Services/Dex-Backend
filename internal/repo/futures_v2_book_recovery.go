@@ -190,7 +190,7 @@ func (s *FuturesV2Store) loadBookRecovery(ctx context.Context, symbol string, ma
 		sum := sha256.Sum256(encoded)
 		if !bytes.Equal(sum[:], hash) || v.command.ValidateEnvelope() != nil || v.command.EffectID != id ||
 			v.command.Symbol != symbol || v.receipt.EffectID != id || v.receipt.Symbol != symbol || v.receipt.Kind != v.command.Kind ||
-			v.receipt.IncidentID != v.command.IncidentID || v.receipt.EvidenceID != v.command.EvidenceID || v.receipt.Status != "applied" || v.receipt.Replayed {
+			v.receipt.IncidentID != v.command.IncidentID || v.receipt.WindowID != v.command.WindowID || v.receipt.EvidenceID != v.command.EvidenceID || v.receipt.Status != "applied" || v.receipt.Replayed {
 			rows.Close()
 			return empty, f2BookConflict("receipt does not authenticate original effect")
 		}
@@ -313,7 +313,7 @@ func (s *FuturesV2Store) loadBookRecovery(ctx context.Context, symbol string, ma
 					orders[side.order] = a
 				}
 			}
-		case "recover", "release-unused": // Receipts remain available for durable incident replay.
+		case "recover", "release-unused", "recover-window": // Receipts remain available for durable incident replay.
 		default:
 			return empty, f2BookConflict("unknown event kind")
 		}
@@ -418,7 +418,8 @@ func f2CheckBookWallet(ctx context.Context, tx pgx.Tx, symbol string) error {
  buckets AS (
  SELECT user_id,(risk_raw::numeric+fee_raw+opening_raw) raw FROM futures_v2_orders
  UNION ALL SELECT user_id,(risk_raw::numeric+fee_raw) FROM futures_v2_lots
- UNION ALL SELECT user_id,remaining_raw::numeric FROM futures_v2_funding),
+ UNION ALL SELECT user_id,remaining_raw::numeric FROM futures_v2_funding
+ UNION ALL SELECT user_id,remaining_raw::numeric FROM futures_v2_window_funds),
  owned AS (SELECT user_id,sum(raw) raw FROM buckets GROUP BY user_id)
  SELECT EXISTS(SELECT 1 FROM scope s LEFT JOIN owned o USING(user_id)
  LEFT JOIN user_balances b ON b.user_id=s.user_id AND b.market_type='FUTURES'

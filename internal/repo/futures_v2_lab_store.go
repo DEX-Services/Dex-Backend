@@ -103,7 +103,7 @@ func (s *FuturesV2Store) Apply(ctx context.Context, c w.Command) (out w.Receipt,
 		return out, err
 	}
 	ctx = context.WithValue(ctx, f2AuditKey{}, &f2AuditScope{effect: c.EffectID})
-	out = w.Receipt{EffectID: c.EffectID, Kind: c.Kind, Symbol: c.Symbol, EvidenceID: c.EvidenceID, IncidentID: c.IncidentID, Status: "applied"}
+	out = w.Receipt{EffectID: c.EffectID, Kind: c.Kind, Symbol: c.Symbol, EvidenceID: c.EvidenceID, IncidentID: c.IncidentID, WindowID: c.WindowID, Status: "applied"}
 	switch c.Kind {
 	case "reserve":
 		err = s.reserve(ctx, tx, c, &out)
@@ -112,9 +112,15 @@ func (s *FuturesV2Store) Apply(ctx context.Context, c w.Command) (out w.Receipt,
 	case "execute":
 		err = s.execute(ctx, tx, c, &out)
 	case "recover":
-		err = s.recover(ctx, tx, c, &out)
+		if err = f2RejectLegacyWindowRecovery(ctx, tx, c.Symbol); err == nil {
+			err = s.recover(ctx, tx, c, &out)
+		}
 	case "release-unused":
-		err = s.releaseUnused(ctx, tx, c, &out)
+		if err = f2RejectLegacyWindowRecovery(ctx, tx, c.Symbol); err == nil {
+			err = s.releaseUnused(ctx, tx, c, &out)
+		}
+	case "recover-window":
+		err = s.recoverWindow(ctx, tx, c, &out)
 	default:
 		return out, w.ErrInvalid
 	}
@@ -275,6 +281,13 @@ func (s *FuturesV2Store) reserve(ctx context.Context, tx pgx.Tx, c w.Command, r 
 		(c.Side != "LONG" && c.Side != "SHORT") || (c.Side == "LONG" && c.MaxPriceRaw != c.LimitPriceRaw) ||
 		c.EvidenceID != "" || c.IncidentID != "" || c.LotID != "" {
 		return w.ErrInvalid
+	}
+	gate, e := f2WindowRisk(ctx, tx, c.Symbol)
+	if e != nil {
+		return e
+	}
+	if gate.Restricted {
+		return w.ErrConflict
 	}
 	var releaseInstalled bool
 	if err := tx.QueryRow(ctx, `SELECT to_regclass('public.futures_v2_release_manifest') IS NOT NULL`).Scan(&releaseInstalled); err != nil {

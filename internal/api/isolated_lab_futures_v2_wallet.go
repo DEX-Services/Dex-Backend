@@ -56,7 +56,7 @@ func RegisterFuturesV2Wallet(mux *http.ServeMux, store FuturesV2WalletStore, sec
 		}
 		r, err := store.Apply(ctx, c)
 		if err == nil && (r.EffectID != c.EffectID || r.Kind != c.Kind || r.Symbol != c.Symbol || r.Status == "" || r.Version <= 0 ||
-			(c.EvidenceID != "" && r.EvidenceID != c.EvidenceID) || (c.IncidentID != "" && r.IncidentID != c.IncidentID)) {
+			(c.EvidenceID != "" && r.EvidenceID != c.EvidenceID) || (c.IncidentID != "" && r.IncidentID != c.IncidentID) || r.WindowID != c.WindowID) {
 			return futuresv2wire.Receipt{}, futuresv2wire.ErrUnavailable
 		}
 		return r, err

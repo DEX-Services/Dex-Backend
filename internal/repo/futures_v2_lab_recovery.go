@@ -20,6 +20,8 @@ type f2Historical struct {
 	PriceRaw         int64  `json:"priceRaw"`
 	EntryNotionalRaw int64  `json:"entryNotionalRaw"`
 	RiskRaw          int64  `json:"riskRaw"`
+	WindowID         string `json:"windowId,omitempty"`
+	EventSequence    int64  `json:"sequence,omitempty"`
 	Committed        bool   `json:"committed"`
 }
 type f2FundingEvidence struct {
@@ -56,7 +58,7 @@ func (s *FuturesV2Store) recover(ctx context.Context, tx pgx.Tx, c w.Command, r 
 	if err != nil {
 		return err
 	}
-	if state != "PENDING" || version != c.ExpectedVersion || symbol != c.Symbol || h.Symbol != symbol || h.Debtor != debtor || h.Beneficiary != beneficiary ||
+	if h.WindowID != "" || h.EventSequence != 0 || state != "PENDING" || version != c.ExpectedVersion || symbol != c.Symbol || h.Symbol != symbol || h.Debtor != debtor || h.Beneficiary != beneficiary ||
 		h.IncidentID != c.IncidentID || !h.Committed || !f2ID.MatchString(h.ExecutedFillID) || h.QtyRaw <= 0 || h.PriceRaw <= 0 || h.RiskRaw <= 0 || h.EntryNotionalRaw <= 0 ||
 		(h.Side != "LONG" && h.Side != "SHORT") || !s.allowed[debtor] || !s.allowed[beneficiary] || debtor == beneficiary || cap < 0 || cap > f2Rate {
 		return w.ErrConflict

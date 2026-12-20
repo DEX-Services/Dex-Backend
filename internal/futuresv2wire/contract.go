@@ -34,6 +34,7 @@ type Command struct {
 	LotID           string `json:"lotId,omitempty"`
 	EvidenceID      string `json:"evidenceId,omitempty"`
 	IncidentID      string `json:"incidentId,omitempty"`
+	WindowID        string `json:"windowId,omitempty"`
 	ExpectedVersion int64  `json:"expectedVersion,omitempty"`
 	RiskRaw         int64  `json:"riskRaw,omitempty"`
 	FeeRaw          int64  `json:"feeRaw,omitempty"`
@@ -52,6 +53,7 @@ type Receipt struct {
 	Symbol             string `json:"symbol"`
 	EvidenceID         string `json:"evidenceId,omitempty"`
 	IncidentID         string `json:"incidentId,omitempty"`
+	WindowID           string `json:"windowId,omitempty"`
 	Version            int64  `json:"version"`
 	Replayed           bool   `json:"replayed"`
 	Status             string `json:"status"`
@@ -68,7 +70,7 @@ func (c Command) ValidateEnvelope() error {
 	if c.Version != Version || !validID.MatchString(c.EffectID) || !validSymbol.MatchString(c.Symbol) {
 		return ErrInvalid
 	}
-	for _, s := range []string{c.PolicyID, c.OrderID, c.UserID, c.LotID, c.EvidenceID, c.IncidentID} {
+	for _, s := range []string{c.PolicyID, c.OrderID, c.UserID, c.LotID, c.EvidenceID, c.IncidentID, c.WindowID} {
 		if s != "" && !validID.MatchString(s) {
 			return ErrInvalid
 		}
@@ -79,7 +81,7 @@ func (c Command) ValidateEnvelope() error {
 		}
 	}
 	noMoney := c.RiskRaw == 0 && c.FeeRaw == 0 && c.OpeningRaw == 0 && c.QtyRaw == 0 && c.LimitPriceRaw == 0 && c.MaxPriceRaw == 0 && c.Leverage == 0 && c.Side == ""
-	if c.LotID != "" {
+	if c.LotID != "" || (c.WindowID != "" && c.Kind != "recover-window") {
 		return ErrInvalid
 	}
 	if c.TimeInForce != "" && (c.Kind != "reserve" || (c.TimeInForce != "GTC" && c.TimeInForce != "IOC")) {
@@ -98,6 +100,10 @@ func (c Command) ValidateEnvelope() error {
 		}
 	case "execute":
 		if noMoney && c.EvidenceID != "" && c.ExpectedVersion == 0 && c.OrderID == "" && c.UserID == "" && c.PolicyID == "" {
+			return nil
+		}
+	case "recover-window":
+		if noMoney && c.WindowID != "" && c.IncidentID == "" && c.EvidenceID == "" && c.ExpectedVersion >= 1 && c.OrderID == "" && c.UserID == "" && c.PolicyID == "" {
 			return nil
 		}
 	case "recover", "release-unused":

@@ -149,6 +149,7 @@ func noUnattributedCash(ctx context.Context, tx pgx.Tx, user string) (bool, erro
 	  COALESCE((SELECT sum(risk_raw::numeric+fee_raw+opening_raw) FROM public.futures_v2_orders WHERE user_id=$1),0)
 	 +COALESCE((SELECT sum(risk_raw::numeric+fee_raw) FROM public.futures_v2_lots WHERE user_id=$1),0)
 	 +COALESCE((SELECT sum(remaining_raw::numeric) FROM public.futures_v2_funding WHERE user_id=$1),0)
+ +COALESCE((SELECT sum(remaining_raw::numeric) FROM public.futures_v2_window_funds WHERE user_id=$1),0)
 	 AND "BI2XUSD">="BI2XUSD_locked" AND "BI2XUSD_locked">=0
 	 FROM public.user_balances WHERE user_id=$1 AND market_type='FUTURES' FOR UPDATE`, user).Scan(&actual, &good)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -220,6 +221,7 @@ func ActivateFuturesV2ReleaseRehearsal(ctx context.Context, pool *pgxpool.Pool, 
 			e = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM public.futures_v2_orders WHERE user_id=$1 AND (qty_raw>0 OR risk_raw>0 OR fee_raw>0 OR opening_raw>0))
              OR EXISTS(SELECT 1 FROM public.futures_v2_lots WHERE user_id=$1 AND (qty_raw>0 OR risk_raw>0 OR fee_raw>0))
              OR EXISTS(SELECT 1 FROM public.futures_v2_funding WHERE user_id=$1 AND remaining_raw>0)
+             OR EXISTS(SELECT 1 FROM public.futures_v2_window_funds WHERE user_id=$1 AND remaining_raw>0)
              OR EXISTS(SELECT 1 FROM public.futures_v2_incidents WHERE state='PENDING' AND (debtor_user_id=$1 OR beneficiary_user_id=$1))`, u).Scan(&owned)
 			if e != nil {
 				return FuturesV2ReleaseOutcome{}, e
@@ -345,6 +347,7 @@ func AdvanceFuturesV2ReleaseRehearsal(ctx context.Context, pool *pgxpool.Pool, m
 		SELECT EXISTS(SELECT 1 FROM public.futures_v2_orders WHERE user_id IN(SELECT user_id FROM owners) AND (state='OPEN' OR qty_raw>0 OR risk_raw>0 OR fee_raw>0 OR opening_raw>0))
 		  OR EXISTS(SELECT 1 FROM public.futures_v2_lots WHERE user_id IN(SELECT user_id FROM owners) AND (qty_raw>0 OR risk_raw>0 OR fee_raw>0 OR entry_notional_raw>0))
 		  OR EXISTS(SELECT 1 FROM public.futures_v2_funding WHERE user_id IN(SELECT user_id FROM owners) AND remaining_raw>0)
+          OR EXISTS(SELECT 1 FROM public.futures_v2_window_funds WHERE user_id IN(SELECT user_id FROM owners) AND remaining_raw>0)
 		  OR EXISTS(SELECT 1 FROM public.futures_v2_incidents WHERE state='PENDING' AND
 		       (debtor_user_id IN(SELECT user_id FROM owners) OR beneficiary_user_id IN(SELECT user_id FROM owners)))
           OR EXISTS(SELECT 1 FROM public.futures_v2_evidence e
