@@ -93,7 +93,13 @@ export DEX_CANONICAL_TREASURY_TEST_DSN="host=127.0.0.1 port=$port dbname=$dbname
 export DEX_CANONICAL_TREASURY_OWNER_DSN="host=$work port=$port dbname=$dbname user=bitdx_fixture_owner sslmode=disable"
 export DEX_CANONICAL_TREASURY_TEST_DIR="$work"
 export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off
-if [ "${BITDX_NATIVE_STANDARD_RECOVERY:-0}" = 1 ]; then
+if [ "${BITDX_NATIVE_STANDARD_OWNED_AUTHORITY:-0}" = 1 ]; then
+ psql -f internal/repo/sql/futures_v2_ordinary_recovery_snapshot_v1.sql
+ psql -f internal/repo/sql/futures_v2_ordinary_owned_authority_v1.sql
+ psql -f internal/repo/testdata/standard_canonical_owned_authority_native.sql
+ "$pg/pg_ctl" -D "$work/data" -m fast -w restart >/dev/null
+ psql -f internal/repo/testdata/standard_canonical_owned_authority_restart_native.sql
+elif [ "${BITDX_NATIVE_STANDARD_RECOVERY:-0}" = 1 ]; then
  psql -f internal/repo/sql/futures_v2_ordinary_recovery_snapshot_v1.sql
  readpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
  psql -v readpass="$readpass" <<'SQL'
