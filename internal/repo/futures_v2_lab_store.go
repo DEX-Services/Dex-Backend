@@ -165,6 +165,9 @@ func (s *FuturesV2Store) Apply(ctx context.Context, c w.Command) (out w.Receipt,
 	if e = f2AppendWriterEpoch(ctx, tx, c, epoch); e != nil {
 		return w.Receipt{}, e
 	}
+	if e = f2AppendWriterPublication(ctx, tx, c, epoch, hash); e != nil {
+		return w.Receipt{}, e
+	}
 	if e = f2CheckWriterBeforeCommit(ctx, tx, c.Symbol, epoch); e != nil {
 		return w.Receipt{}, e
 	}

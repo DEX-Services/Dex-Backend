@@ -142,7 +142,7 @@ func registerFuturesV2Wallet[Request any, Receipt any](
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
 		proof, has, leaseErr := futuresV2WriterHeaders(r)
-		if leaseErr != nil || has && path != FuturesV2WalletPath {
+		if leaseErr != nil || has && path != FuturesV2WalletPath && path != FuturesV2WriterPublicationPath {
 			futuresV2Error(w, 400, "invalid_request")
 			return
 		}

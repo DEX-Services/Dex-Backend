@@ -78,6 +78,9 @@ func TestIsolatedLabFuturesV2WalletSubprocess(t *testing.T) {
 		if e = RegisterFuturesV2WriterLease(mux, service, secret, symbol); e != nil {
 			t.Fatal("isolated writer lease registration failed")
 		}
+		if e = RegisterFuturesV2WriterPublication(mux, service, secret, symbol); e != nil {
+			t.Fatal("isolated writer publication registration failed")
+		}
 	}
 	if os.Getenv("BITDX_V2_RELEASE_REHEARSAL") == "1" {
 		if e = repo.InstallFuturesV2BookRecovery(ctx, pool); e != nil {
