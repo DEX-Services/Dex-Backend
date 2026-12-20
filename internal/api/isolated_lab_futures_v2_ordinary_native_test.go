@@ -45,7 +45,12 @@ func TestIsolatedLabFuturesV2AllocateOrdinaryClearingSubprocess(t *testing.T) {
 	if err != nil {
 		t.Fatal("isolated ordinary allocation fixture unavailable")
 	}
-	if err = store.AllocateOrdinaryClearing(ctx, symbol, owner, "ordinary-native:"+symbol, amount, true); err != nil {
+	if os.Getenv("BITDX_V2_WALLET_ORDINARY_HOLD_EXCESS") == "1" {
+		err = store.AllocateOrdinaryClearingWithSurplusLiability(ctx, symbol, owner, "ordinary-native:"+symbol, amount)
+	} else {
+		err = store.AllocateOrdinaryClearing(ctx, symbol, owner, "ordinary-native:"+symbol, amount, true)
+	}
+	if err != nil {
 		t.Fatal("prefunded ordinary allocation rejected")
 	}
 }

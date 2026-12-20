@@ -445,17 +445,19 @@ func f2CheckBookWallet(ctx context.Context, tx pgx.Tx, symbol string) error {
  UNION ALL SELECT user_id,(risk_raw::numeric+fee_raw) FROM futures_v2_lots
  UNION ALL SELECT user_id,remaining_raw::numeric FROM futures_v2_funding
  UNION ALL SELECT user_id,remaining_raw::numeric FROM futures_v2_window_funds
- UNION ALL SELECT user_id,remaining_raw::numeric FROM futures_v2_ordinary_clearing),
+ UNION ALL SELECT user_id,remaining_raw::numeric+surplus_raw FROM futures_v2_ordinary_clearing),
  owned AS (SELECT user_id,sum(raw) raw FROM buckets GROUP BY user_id)
  SELECT EXISTS(SELECT 1 FROM scope s LEFT JOIN owned o USING(user_id)
  LEFT JOIN user_balances b ON b.user_id=s.user_id AND b.market_type='FUTURES'
  WHERE b.user_id IS NULL OR b."BI2XUSD_locked"<COALESCE(o.raw,0) OR b."BI2XUSD"<b."BI2XUSD_locked")
  OR EXISTS(SELECT 1 FROM futures_v2_ordinary_clearing p
   JOIN user_balances b ON b.user_id=p.user_id AND b.market_type='FUTURES'
-  WHERE p.symbol=$1 AND (b."BI2XUSD_locked"<>p.remaining_raw
+  WHERE p.symbol=$1 AND (p.remaining_raw>p.initial_raw OR b."BI2XUSD_locked"<>p.remaining_raw::numeric+p.surplus_raw
     OR p.version<>1+(SELECT count(*) FROM futures_v2_ordinary_clearing_postings a WHERE a.symbol=p.symbol)
     OR p.remaining_raw<>p.initial_raw::numeric+COALESCE(
-      (SELECT sum(a.delta_raw::numeric) FROM futures_v2_ordinary_clearing_postings a WHERE a.symbol=p.symbol),0)))
+      (SELECT sum(a.delta_raw::numeric-a.surplus_delta_raw) FROM futures_v2_ordinary_clearing_postings a WHERE a.symbol=p.symbol),0)
+    OR p.surplus_raw<>COALESCE(
+      (SELECT sum(a.surplus_delta_raw::numeric) FROM futures_v2_ordinary_clearing_postings a WHERE a.symbol=p.symbol),0)))
  OR EXISTS(SELECT 1 FROM futures_v2_ordinary_clearing_postings j
   JOIN futures_v2_ordinary_clearing p USING(symbol)
   LEFT JOIN futures_v2_receipts r ON r.effect_id=j.effect_id

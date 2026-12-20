@@ -28,22 +28,41 @@ CREATE TABLE IF NOT EXISTS public.futures_v2_ordinary_clearing_postings (
  delta_raw bigint NOT NULL CHECK(delta_raw<>0),
  UNIQUE(symbol,version)
 );
+-- These additive defaults leave all existing pockets and immutable postings
+-- in their original policy/accounting mode. Activation is never a migration.
+ALTER TABLE public.futures_v2_ordinary_clearing
+ ADD COLUMN IF NOT EXISTS hold_excess_liability boolean NOT NULL DEFAULT false,
+ ADD COLUMN IF NOT EXISTS surplus_raw bigint NOT NULL DEFAULT 0;
+ALTER TABLE public.futures_v2_ordinary_clearing_postings
+ ADD COLUMN IF NOT EXISTS surplus_delta_raw bigint NOT NULL DEFAULT 0;
+
 CREATE OR REPLACE FUNCTION public.f2_ordinary_clearing_progress() RETURNS trigger
 LANGUAGE plpgsql SET search_path=pg_catalog,public AS $f$
+DECLARE posted numeric; liability_delta numeric; expected_liability_delta numeric;
 BEGIN
  IF TG_OP='DELETE' THEN RAISE EXCEPTION 'ordinary clearing source cannot be deleted' USING ERRCODE='23514'; END IF;
  IF TG_OP='INSERT' THEN
-  IF NEW.version<>1 OR NEW.remaining_raw<>NEW.initial_raw THEN
+  IF NEW.version<>1 OR NEW.remaining_raw<>NEW.initial_raw OR NEW.surplus_raw<>0 THEN
    RAISE EXCEPTION 'invalid initial clearing source' USING ERRCODE='23514';
   END IF;
   RETURN NEW;
  END IF;
- IF ROW(NEW.symbol,NEW.user_id,NEW.source_ref,NEW.initial_raw,NEW.accept_surplus)
-   IS DISTINCT FROM ROW(OLD.symbol,OLD.user_id,OLD.source_ref,OLD.initial_raw,OLD.accept_surplus)
-   OR NEW.version<>OLD.version+1 OR NOT EXISTS (
-    SELECT 1 FROM public.futures_v2_ordinary_clearing_postings WHERE symbol=NEW.symbol AND version=NEW.version
-      AND delta_raw::numeric=NEW.remaining_raw::numeric-OLD.remaining_raw::numeric)
+ SELECT delta_raw::numeric,surplus_delta_raw::numeric INTO posted,liability_delta
+ FROM public.futures_v2_ordinary_clearing_postings WHERE symbol=NEW.symbol AND version=NEW.version;
+ IF NOT FOUND OR ROW(NEW.symbol,NEW.user_id,NEW.source_ref,NEW.initial_raw,NEW.accept_surplus,NEW.hold_excess_liability)
+   IS DISTINCT FROM ROW(OLD.symbol,OLD.user_id,OLD.source_ref,OLD.initial_raw,OLD.accept_surplus,OLD.hold_excess_liability)
+   OR NEW.version<>OLD.version+1
+   OR liability_delta<>NEW.surplus_raw::numeric-OLD.surplus_raw::numeric
+   OR posted-liability_delta<>NEW.remaining_raw::numeric-OLD.remaining_raw::numeric
  THEN RAISE EXCEPTION 'invalid clearing source transition' USING ERRCODE='23514'; END IF;
+ IF posted>0 THEN
+   IF NOT OLD.accept_surplus THEN RAISE EXCEPTION 'surplus is not authorized' USING ERRCODE='23514'; END IF;
+   expected_liability_delta := greatest(posted-(OLD.initial_raw::numeric-OLD.remaining_raw::numeric),0);
+ ELSE
+   expected_liability_delta := greatest(posted,-OLD.surplus_raw::numeric);
+ END IF;
+ IF liability_delta<>expected_liability_delta OR (liability_delta<>0 AND NOT OLD.hold_excess_liability)
+ THEN RAISE EXCEPTION 'invalid ordinary settlement surplus allocation' USING ERRCODE='23514'; END IF;
  RETURN NEW;
 END $f$;
 CREATE OR REPLACE FUNCTION public.f2_ordinary_clearing_reference_guard() RETURNS trigger
@@ -62,6 +81,18 @@ DO $body$ BEGIN
    AND conname='f2_ordinary_clearing_prefund_ceiling') THEN
   ALTER TABLE public.futures_v2_ordinary_clearing ADD CONSTRAINT f2_ordinary_clearing_prefund_ceiling
    CHECK(remaining_raw<=initial_raw) NOT VALID;
+ END IF;
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='public.futures_v2_ordinary_clearing'::regclass
+   AND conname='f2_ordinary_clearing_surplus_custody') THEN
+  ALTER TABLE public.futures_v2_ordinary_clearing ADD CONSTRAINT f2_ordinary_clearing_surplus_custody
+   CHECK(surplus_raw>=0 AND (NOT hold_excess_liability OR accept_surplus)
+     AND (surplus_raw=0 OR (hold_excess_liability AND remaining_raw=initial_raw))
+     AND remaining_raw::numeric+surplus_raw::numeric<=9223372036854775807);
+ END IF;
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='public.futures_v2_ordinary_clearing_postings'::regclass
+   AND conname='f2_ordinary_clearing_surplus_posting') THEN
+  ALTER TABLE public.futures_v2_ordinary_clearing_postings ADD CONSTRAINT f2_ordinary_clearing_surplus_posting
+   CHECK(surplus_delta_raw BETWEEN least(0,delta_raw) AND greatest(0,delta_raw));
  END IF;
  IF NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='public.futures_v2_evidence'::regclass AND tgname='f2_ordinary_clearing_reference') THEN
   CREATE TRIGGER f2_ordinary_clearing_reference BEFORE INSERT ON public.futures_v2_evidence
@@ -86,6 +117,17 @@ END $body$;
 // Standard startup never calls it. It marks a real independently funded cash
 // hold on a distinct synthetic account, and never credits or borrows money.
 func (s *FuturesV2Store) AllocateOrdinaryClearing(ctx context.Context, symbol, owner, reference string, amountRaw int64, acceptSurplus bool) error {
+	return s.allocateOrdinaryClearing(ctx, symbol, owner, reference, amountRaw, acceptSurplus, false)
+}
+
+// AllocateOrdinaryClearingWithSurplusLiability explicitly authorizes separate
+// same-contract settlement cash custody on a newly funded isolated pocket.
+// The liability does not belong to the custodian or increase its prefund.
+func (s *FuturesV2Store) AllocateOrdinaryClearingWithSurplusLiability(ctx context.Context, symbol, owner, reference string, amountRaw int64) error {
+	return s.allocateOrdinaryClearing(ctx, symbol, owner, reference, amountRaw, true, true)
+}
+
+func (s *FuturesV2Store) allocateOrdinaryClearing(ctx context.Context, symbol, owner, reference string, amountRaw int64, acceptSurplus, holdExcess bool) error {
 	if !f2ID.MatchString(symbol) || !f2ID.MatchString(owner) || !f2ID.MatchString(reference) ||
 		amountRaw <= 0 || !s.allowed[owner] {
 		return w.ErrInvalid
@@ -115,8 +157,8 @@ func (s *FuturesV2Store) AllocateOrdinaryClearing(ctx context.Context, symbol, o
 		if ready.RowsAffected() != 1 {
 			return w.ErrUnfunded
 		}
-		_, e = tx.Exec(ctx, `INSERT INTO futures_v2_ordinary_clearing(symbol,user_id,source_ref,initial_raw,remaining_raw,accept_surplus,version)
-		 VALUES($1,$2,$3,$4,$4,$5,1)`, symbol, owner, reference, amountRaw, acceptSurplus)
+		_, e = tx.Exec(ctx, `INSERT INTO futures_v2_ordinary_clearing(symbol,user_id,source_ref,initial_raw,remaining_raw,accept_surplus,hold_excess_liability,version)
+		 VALUES($1,$2,$3,$4,$4,$5,$6,1)`, symbol, owner, reference, amountRaw, acceptSurplus, holdExcess)
 		return e
 	})
 }
@@ -171,33 +213,45 @@ func (s *FuturesV2Store) applyOrdinaryClearing(ctx context.Context, tx pgx.Tx, c
 		return w.ErrInvalid
 	}
 	var owner, source string
-	var held, ver, initial int64
-	var acceptSurplus bool
-	e := tx.QueryRow(ctx, `SELECT user_id,source_ref,remaining_raw,version,accept_surplus,initial_raw FROM futures_v2_ordinary_clearing
-	  WHERE symbol=$1 FOR UPDATE`, c.Symbol).Scan(&owner, &source, &held, &ver, &acceptSurplus, &initial)
+	var held, surplus, ver, initial int64
+	var acceptSurplus, holdExcess bool
+	e := tx.QueryRow(ctx, `SELECT user_id,source_ref,remaining_raw,surplus_raw,version,accept_surplus,hold_excess_liability,initial_raw
+	  FROM futures_v2_ordinary_clearing WHERE symbol=$1 FOR UPDATE`, c.Symbol).
+		Scan(&owner, &source, &held, &surplus, &ver, &acceptSurplus, &holdExcess, &initial)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return w.ErrUnfunded
 	}
 	if e != nil {
 		return e
 	}
-	if owner == buy.owner || owner == sell.owner || !s.allowed[owner] || ver < 1 || ver == math.MaxInt64 || initial <= 0 || held < 0 || held > initial {
+	if owner == buy.owner || owner == sell.owner || !s.allowed[owner] || ver < 1 || ver == math.MaxInt64 ||
+		initial <= 0 || held < 0 || held > initial || surplus < 0 || surplus > math.MaxInt64-held ||
+		(holdExcess && !acceptSurplus) || (surplus != 0 && (!holdExcess || held != initial)) {
 		return w.ErrConflict
 	}
-	if net > held {
-		return w.ErrUnfunded
-	}
-	// Repay only proven outstanding principal.  This transaction balances
-	// by moving the entire realized surplus; a proportional sweep, uncapped
-	// collection or silent burn would misstate custody.  Until a distinct
-	// surplus destination or net settlement is authorized, reject an excess
-	// as one atomic settlement rather than consuming even the eligible part.
-	if net < 0 && (!acceptSurplus || -net > initial-held) {
-		return w.ErrUnfunded
+	physicalHeld := held + surplus
+	var principalDelta, surplusDelta int64
+	if net > 0 {
+		if net > physicalHeld {
+			return w.ErrUnfunded
+		}
+		// Consume existing same-contract settlement funds first.
+		surplusDelta = -min(net, surplus)
+		principalDelta = -net - surplusDelta
+	} else {
+		incoming := -net
+		if !acceptSurplus || incoming > math.MaxInt64-physicalHeld {
+			return w.ErrUnfunded
+		}
+		principalDelta = min(incoming, initial-held)
+		surplusDelta = incoming - principalDelta
+		if surplusDelta != 0 && !holdExcess {
+			return w.ErrUnfunded
+		}
 	}
 	var physical bool
 	if e = tx.QueryRow(ctx, `SELECT "BI2XUSD_locked"=$2::bigint AND "BI2XUSD">="BI2XUSD_locked" FROM user_balances
-	  WHERE user_id=$1 AND market_type='FUTURES' FOR UPDATE`, owner, held).Scan(&physical); e != nil {
+	  WHERE user_id=$1 AND market_type='FUTURES' FOR UPDATE`, owner, physicalHeld).Scan(&physical); e != nil {
 		return e
 	}
 	if !physical {
@@ -206,10 +260,11 @@ func (s *FuturesV2Store) applyOrdinaryClearing(ctx context.Context, tx pgx.Tx, c
 	if e = s.wallet(ctx, tx, owner, -net, -net, "ordinary-clearing-pnl", source); e != nil {
 		return e
 	}
-	if _, e = tx.Exec(ctx, `INSERT INTO futures_v2_ordinary_clearing_postings(effect_id,symbol,version,delta_raw) VALUES($1,$2,$3,$4)`,
-		c.EffectID, c.Symbol, ver+1, -net); e != nil {
+	if _, e = tx.Exec(ctx, `INSERT INTO futures_v2_ordinary_clearing_postings(effect_id,symbol,version,delta_raw,surplus_delta_raw)
+		VALUES($1,$2,$3,$4,$5)`, c.EffectID, c.Symbol, ver+1, -net, surplusDelta); e != nil {
 		return e
 	}
-	_, e = tx.Exec(ctx, "UPDATE futures_v2_ordinary_clearing SET remaining_raw=$2,version=$3 WHERE symbol=$1", c.Symbol, held-net, ver+1)
+	_, e = tx.Exec(ctx, `UPDATE futures_v2_ordinary_clearing SET remaining_raw=$2,surplus_raw=$3,version=$4 WHERE symbol=$1`,
+		c.Symbol, held+principalDelta, surplus+surplusDelta, ver+1)
 	return e
 }
