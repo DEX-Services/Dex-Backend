@@ -46,6 +46,12 @@ INSERT INTO public.user_balances(user_id,market_type,"BI2XUSD","BI2XUSD_locked")
 SQL
 psql -f internal/repo/sql/futures_v2_ordinary_order_holds_v1.sql
 psql -f internal/repo/sql/futures_v2_ordinary_opening_fill_v1.sql
+if [ "${BITDX_TEST_OPENING_FEE_ESCROW:-0}" = 1 ]; then
+ psql <<'SQL'
+GRANT UPDATE("BI2XUSD") ON public.user_balances TO bitdx_futures_v2_wallet_authority;
+SQL
+ psql -f internal/repo/sql/futures_v2_ordinary_opening_fees_v1.sql
+fi
 psql -f internal/repo/testdata/standard_order_holds_native.sql
 # Failed COMMIT must exit psql and leave no intermediate cash or receipt changes.
 if psql >"$work/late.log" 2>&1 <<'SQL'
@@ -103,4 +109,40 @@ SELECT fixture.assert_true((SELECT count(*) FROM bitdx_v2_authority.ordinary_hol
 SQL
 "$pg/pg_ctl" -D "$work/data" -m fast -w restart >/dev/null
 psql -f internal/repo/testdata/standard_order_holds_restart_native.sql
+if [ "${BITDX_TEST_OPENING_FEE_ESCROW:-0}" = 1 ]; then
+ psql -f internal/repo/testdata/standard_order_opening_fee_native.sql
+ if psql >"$work/fee-expiry.log" 2>&1 <<'SQL'
+\set VERBOSITY verbose
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SET LOCAL ROLE bitdx_futures_v2_wallet_authority;
+UPDATE bitdx_v2_authority.ordinary_opening_fee_escrows_v1
+ SET approved_until=clock_timestamp()+interval '1500 milliseconds' WHERE symbol='BTC-BI2XUSD';
+SELECT fixture.assert_true((fixture.fee_effect()->>'revenueRaw')::bigint=140002,'fee hold prepared before custody approval expiry');
+SELECT pg_sleep(1.7);
+COMMIT;
+SQL
+ then
+  cat "$work/fee-expiry.log"; echo 'expired fee custody approval admitted COMMIT' >&2; exit 1
+ fi
+ grep -q 'fee hold prepared before custody approval expiry' "$work/fee-expiry.log"
+ grep -q 'P8701: fee escrow custody approval expired before commit' "$work/fee-expiry.log"
+ echo 'PASS: actual fee escrow COMMIT expiry rolled back both payer debits, fill and escrow'
+ psql -f internal/repo/testdata/standard_order_opening_fee_commit_native.sql
+ if psql >"$work/unbacked-fee.log" 2>&1 <<'SQL'
+\set VERBOSITY verbose
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SET LOCAL ROLE bitdx_futures_v2_wallet_authority;
+UPDATE bitdx_v2_authority.ordinary_opening_fee_escrows_v1
+ SET credited_raw=credited_raw+1 WHERE symbol='BTC-BI2XUSD';
+COMMIT;
+SQL
+ then
+  cat "$work/unbacked-fee.log"; echo 'unbacked escrow credit admitted COMMIT' >&2; exit 1
+ fi
+ grep -q 'P8701: fee custody credit lacks a balanced audited settlement' "$work/unbacked-fee.log"
+ echo 'PASS: actual COMMIT rejected escrow-only credit without matching wallet transfer and receipt'
+ psql -f internal/repo/testdata/standard_order_opening_fee_partial_native.sql
+ "$pg/pg_ctl" -D "$work/data" -m fast -w restart >/dev/null
+ psql -f internal/repo/testdata/standard_order_opening_fee_restart_native.sql
+fi
 echo 'Native standard order-hold candidate passes (isolated Unix socket; no live or external database)'
