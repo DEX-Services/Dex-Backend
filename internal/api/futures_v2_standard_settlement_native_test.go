@@ -1,3 +1,5 @@
+//go:build darwin || linux
+
 package api
 
 import (
@@ -54,6 +56,10 @@ func TestNativeStandardFuturesV2SettlementEndpoint(t *testing.T) {
 	realData, e := filepath.EvalSymlinks(data)
 	if e != nil || realData != filepath.Join(root, "data") {
 		t.Fatal("wallet data directory is not owned by fixture")
+	}
+	if probe := os.Getenv("BITDX_STANDARD_BOOK_WALLET_PROBE"); probe != "" {
+		runNativeStandardBookWallet(t, ctx, admin, dsn, probe)
+		return
 	}
 	const symbol, release, writer, clientURI = "BTC-BI2XUSD", "fixture-release-write-v1", "wallet-fixture-writer-a", "spiffe://fixture.local/wallet-fixture-writer-a"
 	const lease = "synthetic-wallet-lease-a-0123456789abcdef0123456789"
