@@ -70,7 +70,7 @@ func TestIsolatedLabFuturesV2WalletSubprocess(t *testing.T) {
 		if e = repo.InstallFuturesV2ReleaseRehearsal(ctx, pool); e != nil {
 			t.Fatal("isolated release manifest installation failed")
 		}
-		if e = RegisterFuturesV2BookRecovery(mux, service, secret); e != nil {
+		if e = RegisterFuturesV2BookRecoveryWithPageSize(mux, service, secret, 3); e != nil {
 			t.Fatal("isolated recovery route registration failed")
 		}
 	}

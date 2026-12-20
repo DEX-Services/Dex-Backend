@@ -118,12 +118,21 @@ type FuturesV2BookLot struct {
 	RiskRaw          int64  `json:"riskRaw"`
 	FeeRaw           int64  `json:"feeRaw"`
 }
+
+// FuturesV2BookWatermark identifies a verified symbol snapshot. The count also
+// catches a commit with an allocated sequence lower than a visible sequence.
+type FuturesV2BookWatermark struct {
+	ThroughSequence int64  `json:"throughSequence"`
+	EventCount      int64  `json:"eventCount"`
+	StateDigest     string `json:"stateDigest"`
+}
 type FuturesV2BookSnapshot struct {
-	Symbol          string               `json:"symbol"`
-	ThroughSequence int64                `json:"throughSequence"`
-	Orders          []FuturesV2BookOrder `json:"orders"`
-	Lots            []FuturesV2BookLot   `json:"lots"`
-	Receipts        []w.Receipt          `json:"receipts"`
+	Symbol          string                 `json:"symbol"`
+	ThroughSequence int64                  `json:"throughSequence"`
+	Watermark       FuturesV2BookWatermark `json:"watermark"`
+	Orders          []FuturesV2BookOrder   `json:"orders"`
+	Lots            []FuturesV2BookLot     `json:"lots"`
+	Receipts        []w.Receipt            `json:"receipts"`
 }
 
 type f2BookEvent struct {
@@ -156,24 +165,8 @@ func (s *FuturesV2Store) loadBookRecovery(ctx context.Context, symbol string, ma
 		return empty, e
 	}
 	defer tx.Rollback(ctx)
-	var enabled, gap, pending bool
-	if e = tx.QueryRow(ctx, `SELECT to_regclass('public.futures_v2_book_events') IS NOT NULL`).Scan(&enabled); e != nil {
+	if e = f2CheckBookEvidence(ctx, tx, symbol); e != nil {
 		return empty, e
-	}
-	if !enabled {
-		return empty, f2BookConflict("book journal was not explicitly enabled")
-	}
-	if e = tx.QueryRow(ctx, `SELECT
- EXISTS (SELECT 1 FROM futures_v2_receipts r LEFT JOIN futures_v2_book_events b USING(effect_id)
-   WHERE r.receipt->>'symbol'=$1 AND (b.effect_id IS NULL OR b.symbol<>$1)),
- EXISTS (SELECT 1 FROM futures_v2_evidence v LEFT JOIN futures_v2_executions x ON x.proof_id='execution:'||v.evidence_id AND x.symbol=$1
-   LEFT JOIN futures_v2_book_events b ON b.effect_id=x.effect_id AND b.symbol=$1
-   WHERE v.kind='matching' AND (v.payload->>'symbol'=$1 OR COALESCE(v.payload->>'symbol','')='') AND b.effect_id IS NULL)
- OR EXISTS (SELECT 1 FROM futures_v2_incidents WHERE symbol=$1 AND state='PENDING')`, symbol).Scan(&gap, &pending); e != nil {
-		return empty, e
-	}
-	if gap || pending {
-		return empty, f2BookConflict("missing journal or unresolved matching proof / incident")
 	}
 	rows, e := tx.Query(ctx, `SELECT b.sequence,b.effect_id,b.command,r.receipt,r.request_hash,b.recorded_at FROM futures_v2_book_events b
  JOIN futures_v2_receipts r USING(effect_id) WHERE b.symbol=$1 ORDER BY b.sequence LIMIT $2`, symbol, maxEvents+1)
@@ -330,6 +323,13 @@ func (s *FuturesV2Store) loadBookRecovery(ctx context.Context, symbol string, ma
 	if e = f2VerifyBookRows(ctx, tx, symbol, orders, lots, &out); e != nil {
 		return empty, e
 	}
+	out.Watermark, e = f2ReadBookWatermark(ctx, tx, symbol)
+	if e != nil {
+		return empty, e
+	}
+	if out.Watermark.ThroughSequence != out.ThroughSequence || out.Watermark.EventCount != int64(len(events)) {
+		return empty, f2BookConflict("watermark does not cover verified replay")
+	}
 	if e = tx.Commit(ctx); e != nil {
 		return empty, e
 	}
@@ -402,9 +402,18 @@ func f2VerifyBookRows(ctx context.Context, tx pgx.Tx, symbol string, orders map[
 	if len(lots) != 0 {
 		return f2BookConflict("missing owned lot")
 	}
+	if e = f2CheckBookWallet(ctx, tx, symbol); e != nil {
+		return e
+	}
+	// Physical database row order is irrelevant; priority is the commit ordinal.
+	sort.Slice(out.Orders, func(i, j int) bool { return out.Orders[i].Priority < out.Orders[j].Priority })
+	return nil
+}
+
+func f2CheckBookWallet(ctx context.Context, tx pgx.Tx, symbol string) error {
 	// Validate actual standard wallet coverage, not a second balance.
 	var short bool
-	if e = tx.QueryRow(ctx, `WITH scope AS (
+	if e := tx.QueryRow(ctx, `WITH scope AS (
  SELECT user_id FROM futures_v2_orders WHERE symbol=$1 UNION SELECT user_id FROM futures_v2_lots WHERE symbol=$1),
  buckets AS (
  SELECT user_id,(risk_raw::numeric+fee_raw+opening_raw) raw FROM futures_v2_orders
@@ -419,7 +428,107 @@ func f2VerifyBookRows(ctx context.Context, tx pgx.Tx, symbol string, orders map[
 	if short {
 		return f2BookConflict("wallet does not back replayed custody")
 	}
-	// Physical database row order is irrelevant; priority is the commit ordinal.
-	sort.Slice(out.Orders, func(i, j int) bool { return out.Orders[i].Priority < out.Orders[j].Priority })
 	return nil
+}
+
+// CheckBookRecoveryWatermark performs a final read-only fence without repeating
+// matching replay or exposing order/account data. A successful check is about one
+// database snapshot, not a lease: the caller must still hold exclusive matching
+// authority and prevent evidence or state writers during the readiness handoff.
+func (s *FuturesV2Store) CheckBookRecoveryWatermark(ctx context.Context, symbol string, expected FuturesV2BookWatermark) error {
+	if !f2ID.MatchString(symbol) || expected.ThroughSequence < expected.EventCount || expected.EventCount < 0 ||
+		expected.EventCount > 100000 || (expected.EventCount == 0 && expected.ThroughSequence != 0) || len(expected.StateDigest) != 64 {
+		return w.ErrInvalid
+	}
+	tx, e := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback(ctx)
+	if e = f2CheckBookEvidence(ctx, tx, symbol); e != nil {
+		return e
+	}
+	got, e := f2ReadBookWatermark(ctx, tx, symbol)
+	if e != nil {
+		return e
+	}
+	if got != expected {
+		return f2BookConflict("recovery watermark changed")
+	}
+	if e = f2CheckBookWallet(ctx, tx, symbol); e != nil {
+		return e
+	}
+	return tx.Commit(ctx)
+}
+
+func f2CheckBookEvidence(ctx context.Context, tx pgx.Tx, symbol string) error {
+	var intact, gap, pending bool
+	// These V2 tables provide append-only evidence. An absent/disabled trigger
+	// invalidates recovery, even before a changed proof is observed. Database
+	// superusers/owners able to rewrite schema remain outside this trust model.
+	if e := tx.QueryRow(ctx, `SELECT count(*)=5 FROM (VALUES
+ ('public.futures_v2_book_events','f2_book_immutable'),
+ ('public.futures_v2_receipts','futures_v2_immutable'),
+ ('public.futures_v2_executions','futures_v2_immutable'),
+ ('public.futures_v2_evidence','futures_v2_immutable'),
+ ('public.futures_v2_policies','futures_v2_immutable')
+ ) AS required(relation,name) JOIN pg_catalog.pg_trigger t
+ ON t.tgrelid=to_regclass(required.relation) AND t.tgname=required.name
+ WHERE t.tgenabled IN ('O','A') AND t.tgfoid=to_regprocedure('public.futures_v2_prevent_rewrite()')`).Scan(&intact); e != nil {
+		return e
+	}
+	if !intact {
+		return f2BookConflict("book recovery audit is absent or not immutable")
+	}
+	if e := tx.QueryRow(ctx, `SELECT
+ EXISTS (SELECT 1 FROM futures_v2_receipts r LEFT JOIN futures_v2_book_events b USING(effect_id)
+   WHERE (r.receipt->>'symbol'=$1 AND (b.effect_id IS NULL OR b.symbol<>$1))
+      OR (b.symbol=$1 AND r.receipt->>'symbol' IS DISTINCT FROM $1)),
+ EXISTS (SELECT 1 FROM futures_v2_evidence v LEFT JOIN futures_v2_executions x ON x.proof_id='execution:'||v.evidence_id AND x.symbol=$1
+   LEFT JOIN futures_v2_book_events b ON b.effect_id=x.effect_id AND b.symbol=$1
+      AND b.command->>'kind'='execute' AND b.command->>'evidenceId'=v.evidence_id
+   WHERE v.kind='matching' AND (v.payload->>'symbol'=$1 OR COALESCE(v.payload->>'symbol','')='') AND b.effect_id IS NULL)
+ OR EXISTS (SELECT 1 FROM futures_v2_executions x LEFT JOIN futures_v2_evidence v
+      ON x.proof_id='execution:'||v.evidence_id AND v.kind='matching' AND v.payload->>'symbol'=$1
+   LEFT JOIN futures_v2_book_events b ON b.effect_id=x.effect_id AND b.symbol=$1
+      AND b.command->>'kind'='execute' AND b.command->>'evidenceId'=v.evidence_id
+   WHERE x.symbol=$1 AND x.proof_id LIKE 'execution:%' AND b.effect_id IS NULL)
+ OR EXISTS (SELECT 1 FROM futures_v2_incidents WHERE symbol=$1 AND state='PENDING')`, symbol).Scan(&gap, &pending); e != nil {
+		return e
+	}
+	if gap || pending {
+		return f2BookConflict("missing journal or unresolved matching proof / incident")
+	}
+	return nil
+}
+
+func f2ReadBookWatermark(ctx context.Context, tx pgx.Tx, symbol string) (FuturesV2BookWatermark, error) {
+	var out FuturesV2BookWatermark
+	var sized bool
+	// Per-row fingerprints keep intermediate strings bounded. Include MVCC row
+	// versions to detect an identical-value replacement of mutable ownership.
+	// Include journal identities as well as MAX/count: MAX alone cannot catch
+	// another transaction publishing a lower already-allocated sequence.
+	e := tx.QueryRow(ctx, `WITH
+ events AS (
+ SELECT sequence, encode(sha256(convert_to(jsonb_build_array(sequence,effect_id)::text,'UTF8')),'hex') digest
+ FROM futures_v2_book_events WHERE symbol=$1 ORDER BY sequence LIMIT 100001
+ ), orders AS (
+ SELECT order_id,encode(sha256(convert_to(jsonb_build_array(to_jsonb(o),xmin::text)::text,'UTF8')),'hex') digest
+ FROM futures_v2_orders o WHERE symbol=$1 ORDER BY order_id COLLATE "C" LIMIT 100001
+ ), lots AS (
+ SELECT lot_id,encode(sha256(convert_to(jsonb_build_array(to_jsonb(l),xmin::text)::text,'UTF8')),'hex') digest
+ FROM futures_v2_lots l WHERE symbol=$1 ORDER BY lot_id COLLATE "C" LIMIT 100001
+ ), e AS (SELECT coalesce(max(sequence),0) highest,count(*) n,coalesce(string_agg(digest,'' ORDER BY sequence),'') hashes FROM events),
+ o AS (SELECT count(*) n,coalesce(string_agg(digest,'' ORDER BY order_id COLLATE "C"),'') hashes FROM orders),
+ l AS (SELECT count(*) n,coalesce(string_agg(digest,'' ORDER BY lot_id COLLATE "C"),'') hashes FROM lots)
+ SELECT e.highest,e.n,encode(sha256(convert_to(jsonb_build_array($1::text,e.hashes,o.hashes,l.hashes)::text,'UTF8')),'hex'),
+ e.n<=100000 AND o.n<=100000 AND l.n<=100000 FROM e CROSS JOIN o CROSS JOIN l`, symbol).Scan(&out.ThroughSequence, &out.EventCount, &out.StateDigest, &sized)
+	if e != nil {
+		return FuturesV2BookWatermark{}, e
+	}
+	if !sized {
+		return FuturesV2BookWatermark{}, f2BookConflict("watermark requires a verified checkpoint")
+	}
+	return out, nil
 }

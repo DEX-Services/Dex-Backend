@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -169,4 +170,119 @@ func TestFuturesV2NativeBookRecoveryKeepsLateEscrowReceipt(t *testing.T) {
 	f2Assert.Equal(t, 2, len(got.Receipts))
 	f2Assert.Equal(t, "release-unused", got.Receipts[1].Kind)
 	f2Assert.Equal(t, 0, len(got.Lots))
+}
+
+func TestFuturesV2NativeBookWatermarkMarketIsolationAndLateMutation(t *testing.T) {
+	f := nativeV2BookFixture(t, []int64{100 * rawUSD, 100 * rawUSD})
+	f2Assert.NoError(t, InstallFuturesV2BookRecovery(f.ctx, f.p))
+	a, e := f.s.LoadBookRecovery(f.ctx, v2TestSymbol)
+	f2Assert.NoError(t, e)
+	f2Assert.Equal(t, int64(0), a.Watermark.ThroughSequence)
+	f2Assert.Equal(t, int64(0), a.Watermark.EventCount)
+	f2Assert.NoError(t, f.s.CheckBookRecoveryWatermark(f.ctx, v2TestSymbol, a.Watermark))
+	f2Assert.ErrorIs(t, f.s.CheckBookRecoveryWatermark(f.ctx, v2TestSymbol, FuturesV2BookWatermark{}), w.ErrInvalid)
+
+	other := "OTHER-PERP"
+	f.attest("matching", f.id+"-unrelated", f2Match{Symbol: other})
+	f2Assert.NoError(t, f.s.CheckBookRecoveryWatermark(f.ctx, v2TestSymbol, a.Watermark))
+	emptyOther := a.Watermark
+	f2Assert.ErrorIs(t, f.s.CheckBookRecoveryWatermark(f.ctx, other, emptyOther), w.ErrConflict)
+	cmd := f.reserve(0, "owned-watermark", "LONG", 1)
+	cmd.TimeInForce = "GTC"
+	f.commandOK(cmd)
+	f2Assert.ErrorIs(t, f.s.CheckBookRecoveryWatermark(f.ctx, v2TestSymbol, a.Watermark), w.ErrConflict)
+	live, e := f.s.LoadBookRecovery(f.ctx, v2TestSymbol)
+	f2Assert.NoError(t, e)
+	r, e := f.s.Apply(f.ctx, cmd)
+	f2Assert.NoError(t, e)
+	f2Assert.True(t, r.Replayed)
+	f2Assert.NoError(t, f.s.CheckBookRecoveryWatermark(f.ctx, v2TestSymbol, live.Watermark))
+
+	// Start a separate read transaction and pin its snapshot, then commit a
+	// same-symbol metadata rewrite. The old transaction is coherent but stale;
+	// a fresh check must reject a changed row without a new journal sequence.
+	reader, e := f.p.BeginTx(f.ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	f2Assert.NoError(t, e)
+	defer reader.Rollback(f.ctx)
+	before, e := f2ReadBookWatermark(f.ctx, reader, v2TestSymbol)
+	f2Assert.NoError(t, e)
+	_, e = f.p.Exec(f.ctx, `UPDATE futures_v2_orders SET version=version WHERE order_id=$1`, cmd.OrderID)
+	f2Assert.NoError(t, e)
+	observed, e := f2ReadBookWatermark(f.ctx, reader, v2TestSymbol)
+	f2Assert.NoError(t, e)
+	f2Assert.Equal(t, before, observed)
+	f2Assert.ErrorIs(t, f.s.CheckBookRecoveryWatermark(f.ctx, v2TestSymbol, live.Watermark), w.ErrConflict)
+}
+
+func TestFuturesV2NativeBookWatermarkDetectsOutOfOrderCommit(t *testing.T) {
+	f := nativeV2BookFixture(t, []int64{100 * rawUSD, 100 * rawUSD})
+	f2Assert.NoError(t, InstallFuturesV2BookRecovery(f.ctx, f.p))
+	// Seed pending index entries through two independent authorized fixture
+	// SQL transactions to simulate future per-symbol writers allocating
+	// identity before committing. The actual Apply serializes its writers.
+	low, e := f.p.Begin(f.ctx)
+	f2Assert.NoError(t, e)
+	defer low.Rollback(f.ctx)
+	add := func(tx pgx.Tx, name string) {
+		t.Helper()
+		id := f.id + name
+		_, err := tx.Exec(f.ctx, `INSERT INTO futures_v2_receipts(effect_id,request_hash,receipt) VALUES($1,decode(repeat('00',32),'hex'),jsonb_build_object('symbol',$2::text))`, id, v2TestSymbol)
+		f2Assert.NoError(t, err)
+		_, err = tx.Exec(f.ctx, `INSERT INTO futures_v2_book_events(effect_id,symbol,command) VALUES($1,$2,'{}')`, id, v2TestSymbol)
+		f2Assert.NoError(t, err)
+	}
+	add(low, "-pending-low")
+	high, e := f.p.Begin(f.ctx)
+	f2Assert.NoError(t, e)
+	defer high.Rollback(f.ctx)
+	add(high, "-committed-high")
+	f2Assert.NoError(t, high.Commit(f.ctx))
+	tx, e := f.p.Begin(f.ctx)
+	f2Assert.NoError(t, e)
+	before, e := f2ReadBookWatermark(f.ctx, tx, v2TestSymbol)
+	f2Assert.NoError(t, e)
+	f2Assert.NoError(t, tx.Commit(f.ctx))
+	f2Assert.Equal(t, int64(1), before.EventCount)
+	f2Assert.NoError(t, low.Commit(f.ctx))
+	tx, e = f.p.Begin(f.ctx)
+	f2Assert.NoError(t, e)
+	after, e := f2ReadBookWatermark(f.ctx, tx, v2TestSymbol)
+	f2Assert.NoError(t, e)
+	f2Assert.NoError(t, tx.Commit(f.ctx))
+	f2Assert.Equal(t, before.ThroughSequence, after.ThroughSequence)
+	f2Assert.Equal(t, int64(2), after.EventCount)
+	f2Assert.ErrorIs(t, f.s.CheckBookRecoveryWatermark(f.ctx, v2TestSymbol, before), w.ErrConflict)
+}
+
+func TestFuturesV2NativeBookWatermarkFencesIndependentEvidenceAndCustody(t *testing.T) {
+	f := nativeV2BookFixture(t, []int64{100 * rawUSD, 100 * rawUSD})
+	f2Assert.NoError(t, InstallFuturesV2BookRecovery(f.ctx, f.p))
+	cmd := f.reserve(0, "owned-wallet", "LONG", 1)
+	cmd.TimeInForce = "GTC"
+	f.commandOK(cmd)
+	initial, e := f.s.LoadBookRecovery(f.ctx, v2TestSymbol)
+	f2Assert.NoError(t, e)
+	_, e = f.p.Exec(f.ctx, `UPDATE user_balances SET "BI2XUSD_locked"=0 WHERE user_id=$1 AND market_type='FUTURES'`, cmd.UserID)
+	if e == nil || !strings.Contains(e.Error(), "not backed by the standard wallet lock") {
+		t.Fatalf("custody guard did not reject invalid write: %v", e)
+	}
+	f2Assert.NoError(t, f.s.CheckBookRecoveryWatermark(f.ctx, v2TestSymbol, initial.Watermark))
+	_, e = f.p.Exec(f.ctx, `INSERT INTO futures_v2_incidents(incident_id,symbol,debtor_user_id,beneficiary_user_id,loss_raw,cap_rate_raw,cap_enabled,policy_id,state,version) VALUES($1,$2,$3,$4,1,20000000,true,$5,'PENDING',1)`, f.id+"-wide", v2TestSymbol, f.users[0], f.users[1], f.policy)
+	f2Assert.NoError(t, e)
+	if err := f.s.CheckBookRecoveryWatermark(f.ctx, v2TestSymbol, initial.Watermark); err == nil || !strings.Contains(err.Error(), "unresolved matching proof / incident") {
+		t.Fatalf("unexpected fence result: %v", err)
+	}
+}
+
+func TestFuturesV2NativeBookWatermarkRejectsOrphanMatchingClaim(t *testing.T) {
+	f := nativeV2BookFixture(t, []int64{100 * rawUSD, 100 * rawUSD})
+	f2Assert.NoError(t, InstallFuturesV2BookRecovery(f.ctx, f.p))
+	cmd := f.reserve(0, "orphan-claim", "LONG", 1)
+	cmd.TimeInForce = "GTC"
+	f.commandOK(cmd)
+	initial, e := f.s.LoadBookRecovery(f.ctx, v2TestSymbol)
+	f2Assert.NoError(t, e)
+	_, e = f.p.Exec(f.ctx, `INSERT INTO futures_v2_executions(proof_id,effect_id,symbol) VALUES($1,$2,$3)`, "execution:"+f.id+"-unknown-proof", cmd.EffectID, v2TestSymbol)
+	f2Assert.NoError(t, e)
+	f2Assert.ErrorIs(t, f.s.CheckBookRecoveryWatermark(f.ctx, v2TestSymbol, initial.Watermark), w.ErrConflict)
 }
