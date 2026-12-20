@@ -67,6 +67,9 @@ func TestIsolatedLabFuturesV2WalletSubprocess(t *testing.T) {
 		if e = RegisterFuturesV2WindowRisk(mux, service, secret, symbol); e != nil {
 			t.Fatal("isolated window risk route registration failed")
 		}
+		if e = RegisterFuturesV2RestrictedWindow(mux, service, secret, symbol); e != nil {
+			t.Fatal("isolated exact window route registration failed")
+		}
 	}
 	if os.Getenv("BITDX_V2_RELEASE_REHEARSAL") == "1" {
 		if e = repo.InstallFuturesV2BookRecovery(ctx, pool); e != nil {
