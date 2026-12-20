@@ -306,11 +306,15 @@ func (s *FuturesV2Store) execute(ctx context.Context, tx pgx.Tx, c w.Command, r 
 			return e
 		}
 	}
-	// A close backed by an opening side can only proceed when its realized cash
-	// delta is zero. A PnL transfer can be funded by the other matched side's
-	// loss, but not minted from an unrelated balance, reserve, or arbitrary key.
+	// Ordinary clearing is separately opted-in custody, not the bankruptcy
+	// or window backstop. Forced fills remain strictly equal and opposite.
 	if buy.pnl != -sell.pnl {
-		return w.ErrUnfunded
+		if forced {
+			return w.ErrUnfunded
+		}
+		if e = s.applyOrdinaryClearing(ctx, tx, c, &buy, &sell); e != nil {
+			return e
+		}
 	}
 	if actualGap {
 		debtor, winner := &buy, &sell

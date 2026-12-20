@@ -81,6 +81,11 @@ func TestIsolatedLabFuturesV2WalletSubprocess(t *testing.T) {
 		if e = RegisterFuturesV2BookRecoveryWithPageSize(mux, service, secret, 3); e != nil {
 			t.Fatal("isolated recovery route registration failed")
 		}
+		if symbol := os.Getenv("BITDX_V2_WINDOW_RISK_SYMBOL"); symbol != "" {
+			if e = RegisterFuturesV2RestrictedBookRecoveryWithPageSize(mux, service, secret, symbol, 3); e != nil {
+				t.Fatal("isolated restricted cold recovery route registration failed")
+			}
+		}
 	}
 	listener, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {

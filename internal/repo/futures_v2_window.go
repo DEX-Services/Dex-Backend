@@ -270,11 +270,21 @@ type f2WindowNetProof struct {
 }
 
 func (s *FuturesV2Store) windowManifest(ctx context.Context, tx pgx.Tx, a f2Window) ([]f2WindowLoss, []f2WindowFund, []byte, error) {
+	return s.readWindowManifest(ctx, tx, a, true)
+}
+
+// A repeatable-read restricted snapshot independently verifies the same
+// proofs without taking row locks or changing a window.
+func (s *FuturesV2Store) readWindowManifest(ctx context.Context, tx pgx.Tx, a f2Window, writer bool) ([]f2WindowLoss, []f2WindowFund, []byte, error) {
+	var lockLosses, lockFunds string
+	if writer {
+		lockLosses, lockFunds = " FOR UPDATE OF i", " FOR UPDATE"
+	}
 	var losses []f2WindowLoss
 	var funds []f2WindowFund
 	q, e := tx.Query(ctx, `SELECT l.incident_id,l.evidence_id,l.event_seq,i.debtor_user_id,i.beneficiary_user_id,i.symbol,i.state,i.loss_raw,i.version
  FROM futures_v2_window_losses l JOIN futures_v2_incidents i USING(incident_id) WHERE l.window_id=$1
- ORDER BY l.event_seq,l.incident_id LIMIT $2 FOR UPDATE OF i`, a.ID, maxWindowMembers+1)
+ ORDER BY l.event_seq,l.incident_id LIMIT $2`+lockLosses, a.ID, maxWindowMembers+1)
 	if e != nil {
 		return nil, nil, nil, e
 	}
@@ -330,7 +340,7 @@ func (s *FuturesV2Store) windowManifest(ctx context.Context, tx pgx.Tx, a f2Wind
 		affected[x.Payee] = true
 	}
 	q, e = tx.Query(ctx, `SELECT source_id,user_id,kind,event_seq,funded_raw,remaining_raw,post_seal FROM futures_v2_window_funds
- WHERE window_id=$1 ORDER BY (kind='treasury'),event_seq,source_id LIMIT $2 FOR UPDATE`, a.ID, maxWindowMembers+1)
+ WHERE window_id=$1 ORDER BY (kind='treasury'),event_seq,source_id LIMIT $2`+lockFunds, a.ID, maxWindowMembers+1)
 	if e != nil {
 		return nil, nil, nil, e
 	}
@@ -358,6 +368,13 @@ func (s *FuturesV2Store) windowManifest(ctx context.Context, tx pgx.Tx, a f2Wind
 			return nil, nil, nil, e
 		}
 		p := x.Proof
+		blocked, err := f2DedicatedClearingOwner(ctx, tx, x.Owner)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if blocked {
+			return nil, nil, nil, w.ErrConflict
+		}
 		if (!x.PostSeal && (x.Seq < a.First || x.Seq > a.Through)) || (x.PostSeal && (x.Seq <= a.Through || x.Kind != "treasury")) ||
 			p.PostSealAllocation != x.PostSeal || p.Sequence != x.Seq || p.WindowID != a.ID || p.Symbol != a.Symbol ||
 			p.Account != x.Owner || p.Kind != x.Kind || p.FundedRaw != x.Funded || x.Remaining != x.Funded || x.Funded <= 0 ||

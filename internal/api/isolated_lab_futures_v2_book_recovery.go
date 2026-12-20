@@ -25,15 +25,18 @@ import (
 )
 
 const (
-	FuturesV2BookRecoveryPath = "/internal/v2/futures/book-recovery"
-	recoveryNonceHeader       = "X-Bitdx-Recovery-Nonce"
-	recoveryCursorHeader      = "X-Bitdx-Recovery-Cursor"
-	recoverySignatureHeader   = "X-Bitdx-Recovery-Signature"
-	recoveryCursorDomain      = "BitDx Futures V2 recovery cursor v3\x00"
-	recoveryPageDomain        = "BitDx Futures V2 recovery page v3\x00"
-	recoveryCursorPayload     = 16 + 8 + 4
-	recoveryLimitRows         = 300000
-	recoveryMaxPageBytes      = 2 << 20
+	FuturesV2BookRecoveryPath           = "/internal/v2/futures/book-recovery"
+	FuturesV2RestrictedBookRecoveryPath = "/internal/v2/futures/restricted-book-recovery"
+	recoveryNonceHeader                 = "X-Bitdx-Recovery-Nonce"
+	recoveryCursorHeader                = "X-Bitdx-Recovery-Cursor"
+	recoverySignatureHeader             = "X-Bitdx-Recovery-Signature"
+	recoveryCursorDomain                = "BitDx Futures V2 recovery cursor v3\x00"
+	recoveryPageDomain                  = "BitDx Futures V2 recovery page v3\x00"
+	restrictedRecoveryPageDomain        = "BitDx Futures V2 restricted recovery page v3\x00"
+	restrictedRecoveryCursorDomain      = "BitDx Futures V2 restricted recovery cursor v3\x00"
+	recoveryCursorPayload               = 16 + 8 + 4
+	recoveryLimitRows                   = 300000
+	recoveryMaxPageBytes                = 2 << 20
 )
 
 var (
@@ -45,6 +48,11 @@ var (
 type FuturesV2BookSnapshotStore interface {
 	LoadBookRecovery(context.Context, string) (repo.FuturesV2BookSnapshot, error)
 	CheckBookRecoveryWatermark(context.Context, string, repo.FuturesV2BookWatermark) error
+}
+
+type FuturesV2RestrictedBookSnapshotStore interface {
+	LoadRestrictedBookRecovery(context.Context, string) (repo.FuturesV2BookSnapshot, error)
+	CheckRestrictedBookRecoveryWatermark(context.Context, string, repo.FuturesV2BookWatermark, repo.FuturesV2BookRestriction) error
 }
 
 type recoveryCaps struct {
@@ -60,6 +68,7 @@ type recoverySession struct {
 	nonce                              string
 	expires                            int64
 	watermark                          repo.FuturesV2BookWatermark
+	restriction                        *repo.FuturesV2BookRestriction
 	orderCount, lotCount, receiptCount int
 	sealed                             bool
 	sealSerial                         uint64
@@ -69,36 +78,39 @@ type recoverySession struct {
 }
 
 type recoveryPage struct {
-	Version         int               `json:"version"`
-	Symbol          string            `json:"symbol"`
-	Nonce           string            `json:"nonce"`
-	StateDigest     string            `json:"stateDigest"`
-	SnapshotID      string            `json:"snapshotId"`
-	ThroughSequence int64             `json:"throughSequence"`
-	EventCount      int64             `json:"eventCount"`
-	ExpiresUnix     int64             `json:"expiresUnix"`
-	OrderCount      int               `json:"orderCount"`
-	LotCount        int               `json:"lotCount"`
-	ReceiptCount    int               `json:"receiptCount"`
-	Offset          int               `json:"offset"`
-	NextCursor      string            `json:"nextCursor"`
-	Sealed          bool              `json:"sealed"`
-	Orders          []json.RawMessage `json:"orders"`
-	Lots            []json.RawMessage `json:"lots"`
-	Receipts        []json.RawMessage `json:"receipts"`
+	Version         int                            `json:"version"`
+	Symbol          string                         `json:"symbol"`
+	Nonce           string                         `json:"nonce"`
+	StateDigest     string                         `json:"stateDigest"`
+	Restriction     *repo.FuturesV2BookRestriction `json:"restriction,omitempty"`
+	SnapshotID      string                         `json:"snapshotId"`
+	ThroughSequence int64                          `json:"throughSequence"`
+	EventCount      int64                          `json:"eventCount"`
+	ExpiresUnix     int64                          `json:"expiresUnix"`
+	OrderCount      int                            `json:"orderCount"`
+	LotCount        int                            `json:"lotCount"`
+	ReceiptCount    int                            `json:"receiptCount"`
+	Offset          int                            `json:"offset"`
+	NextCursor      string                         `json:"nextCursor"`
+	Sealed          bool                           `json:"sealed"`
+	Orders          []json.RawMessage              `json:"orders"`
+	Lots            []json.RawMessage              `json:"lots"`
+	Receipts        []json.RawMessage              `json:"receipts"`
 }
 
 type recoveryHandler struct {
-	store       FuturesV2BookSnapshotStore
-	secret      []byte
-	caps        recoveryCaps
-	mu          sync.Mutex
-	starting    map[string]struct{}
-	active      map[[16]byte]*recoverySession
-	nonces      map[string]*recoverySession
-	activeCount int
-	sealSerial  uint64
-	sealSlots   chan struct{}
+	store                                 FuturesV2BookSnapshotStore
+	restricted                            FuturesV2RestrictedBookSnapshotStore
+	path, scope, pageDomain, cursorDomain string
+	secret                                []byte
+	caps                                  recoveryCaps
+	mu                                    sync.Mutex
+	starting                              map[string]struct{}
+	active                                map[[16]byte]*recoverySession
+	nonces                                map[string]*recoverySession
+	activeCount                           int
+	sealSerial                            uint64
+	sealSlots                             chan struct{}
 }
 
 // RegisterFuturesV2BookRecovery mounts an opted-in local-only reconciliation
@@ -117,13 +129,32 @@ func RegisterFuturesV2BookRecoveryWithPageSize(mux *http.ServeMux, store Futures
 }
 
 func registerFuturesV2BookRecovery(mux *http.ServeMux, store FuturesV2BookSnapshotStore, secret string, caps recoveryCaps) error {
-	if mux == nil || store == nil || !futuresV2Token.MatchString(secret) ||
+	return registerFuturesV2BookRecoveryMode(mux, store, nil, secret, "", caps)
+}
+
+func RegisterFuturesV2RestrictedBookRecoveryWithPageSize(mux *http.ServeMux, store FuturesV2RestrictedBookSnapshotStore, secret, symbol string, maxRows int) error {
+	if store == nil || !futuresV2RecoverySymbol.MatchString(symbol) {
+		return errors.New("missing isolated restricted recovery scope")
+	}
+	return registerFuturesV2BookRecoveryMode(mux, nil, store, secret, symbol, recoveryCaps{
+		rows: maxRows, pageBytes: recoveryMaxPageBytes, snapshotBytes: 16 << 20, sessions: 4,
+		ttl: 15 * time.Second, now: time.Now, random: rand.Reader,
+	})
+}
+
+func registerFuturesV2BookRecoveryMode(mux *http.ServeMux, store FuturesV2BookSnapshotStore, restricted FuturesV2RestrictedBookSnapshotStore, secret, symbol string, caps recoveryCaps) error {
+	if mux == nil || (store == nil) == (restricted == nil) || !futuresV2Token.MatchString(secret) ||
 		caps.rows < 1 || caps.rows > recoveryLimitRows || caps.pageBytes < 1 || caps.pageBytes > recoveryMaxPageBytes ||
 		caps.snapshotBytes < 1 || caps.sessions < 1 || caps.ttl < time.Second || caps.now == nil || caps.random == nil {
 		return errors.New("isolated book recovery configuration is incomplete")
 	}
-	h := &recoveryHandler{store: store, secret: []byte(secret), caps: caps, starting: make(map[string]struct{}), active: make(map[[16]byte]*recoverySession), nonces: make(map[string]*recoverySession), sealSlots: make(chan struct{}, caps.sessions)}
-	mux.HandleFunc(FuturesV2BookRecoveryPath, h.serve)
+	h := &recoveryHandler{store: store, restricted: restricted, path: FuturesV2BookRecoveryPath, scope: symbol, pageDomain: recoveryPageDomain, cursorDomain: recoveryCursorDomain, secret: []byte(secret), caps: caps, starting: make(map[string]struct{}), active: make(map[[16]byte]*recoverySession), nonces: make(map[string]*recoverySession), sealSlots: make(chan struct{}, caps.sessions)}
+	if restricted != nil {
+		h.path = FuturesV2RestrictedBookRecoveryPath
+		h.pageDomain = restrictedRecoveryPageDomain
+		h.cursorDomain = restrictedRecoveryCursorDomain
+	}
+	mux.HandleFunc(h.path, h.serve)
 	return nil
 }
 
@@ -149,7 +180,7 @@ func (h *recoveryHandler) serve(w http.ResponseWriter, r *http.Request) {
 	symbol := q.Get("symbol")
 	cursors := r.Header.Values(recoveryCursorHeader)
 	nonces := r.Header.Values(recoveryNonceHeader)
-	if r.URL.Path != FuturesV2BookRecoveryPath || r.URL.EscapedPath() != FuturesV2BookRecoveryPath ||
+	if r.URL.Path != h.path || r.URL.EscapedPath() != h.path || (h.scope != "" && symbol != h.scope) ||
 		len(q) != 1 || len(q["symbol"]) != 1 || r.URL.RawQuery != "symbol="+symbol ||
 		!futuresV2RecoverySymbol.MatchString(symbol) || r.ContentLength != 0 || len(r.TransferEncoding) != 0 || len(cursors) > 1 || len(nonces) != 1 || !recoveryNonceFormat.MatchString(nonces[0]) {
 		futuresV2Error(w, 400, "invalid_request")
@@ -191,7 +222,13 @@ func (h *recoveryHandler) serve(w http.ResponseWriter, r *http.Request) {
 			futuresV2Error(w, 503, "unavailable")
 			return
 		}
-		if err := h.store.CheckBookRecoveryWatermark(ctx, symbol, s.watermark); err != nil {
+		var err error
+		if h.restricted != nil {
+			err = h.restricted.CheckRestrictedBookRecoveryWatermark(ctx, symbol, s.watermark, *s.restriction)
+		} else {
+			err = h.store.CheckBookRecoveryWatermark(ctx, symbol, s.watermark)
+		}
+		if err != nil {
 			recoveryStoreError(w, err)
 			return
 		}
@@ -243,7 +280,13 @@ func (h *recoveryHandler) start(ctx context.Context, w http.ResponseWriter, symb
 	}()
 	h.mu.Unlock()
 
-	snap, err := h.store.LoadBookRecovery(ctx, symbol)
+	var snap repo.FuturesV2BookSnapshot
+	var err error
+	if h.restricted != nil {
+		snap, err = h.restricted.LoadRestrictedBookRecovery(ctx, symbol)
+	} else {
+		snap, err = h.store.LoadBookRecovery(ctx, symbol)
+	}
 	if err != nil {
 		recoveryStoreError(w, err)
 		return
@@ -286,6 +329,18 @@ func (h *recoveryHandler) start(ctx context.Context, w http.ResponseWriter, symb
 
 func (h *recoveryHandler) freeze(symbol, nonce string, snap repo.FuturesV2BookSnapshot) (*recoverySession, error) {
 	m := snap.Watermark
+	if (h.restricted != nil) != (snap.Restriction != nil) {
+		return nil, errors.New("wrong recovery transcript class")
+	}
+	var restriction *repo.FuturesV2BookRestriction
+	if snap.Restriction != nil {
+		x := *snap.Restriction
+		if !f2WindowIdentifier.MatchString(x.WindowID) || x.WindowVersion < 1 || x.PendingCount < 1 || x.LiabilityRaw <= 0 ||
+			x.EscrowRaw < x.LiabilityRaw || !recoveryDigestFormat.MatchString(x.ProofDigest) {
+			return nil, errors.New("invalid restricted recovery snapshot")
+		}
+		restriction = &x
+	}
 	if snap.Symbol != symbol || m.ThroughSequence != snap.ThroughSequence || m.ThroughSequence < 0 ||
 		m.EventCount < 0 || m.EventCount > m.ThroughSequence || (m.EventCount == 0) != (m.ThroughSequence == 0) ||
 		!recoveryDigestFormat.MatchString(m.StateDigest) || m.EventCount != int64(len(snap.Receipts)) ||
@@ -293,7 +348,7 @@ func (h *recoveryHandler) freeze(symbol, nonce string, snap repo.FuturesV2BookSn
 		len(snap.Orders)+len(snap.Lots)+len(snap.Receipts) > recoveryLimitRows {
 		return nil, errors.New("invalid book recovery snapshot")
 	}
-	s := &recoverySession{symbol: symbol, nonce: nonce, watermark: m, orderCount: len(snap.Orders), lotCount: len(snap.Lots), receiptCount: len(snap.Receipts)}
+	s := &recoverySession{symbol: symbol, nonce: nonce, watermark: m, restriction: restriction, orderCount: len(snap.Orders), lotCount: len(snap.Lots), receiptCount: len(snap.Receipts)}
 	budget := h.caps.snapshotBytes
 	var err error
 	// Include accounting overhead for the raw-message descriptors, not only
@@ -378,7 +433,7 @@ func (h *recoveryHandler) retire(s *recoverySession) bool {
 func (h *recoveryHandler) page(s *recoverySession, offset int, sealed bool) ([]byte, error) {
 	page := recoveryPage{
 		Version: 3, Symbol: s.symbol, Nonce: s.nonce, StateDigest: s.watermark.StateDigest, SnapshotID: hex.EncodeToString(s.id[:]), ThroughSequence: s.watermark.ThroughSequence,
-		EventCount: s.watermark.EventCount, ExpiresUnix: s.expires,
+		EventCount: s.watermark.EventCount, ExpiresUnix: s.expires, Restriction: s.restriction,
 		OrderCount: s.orderCount, LotCount: s.lotCount, ReceiptCount: s.receiptCount, Offset: offset, Sealed: sealed,
 		Orders: []json.RawMessage{}, Lots: []json.RawMessage{}, Receipts: []json.RawMessage{},
 	}
@@ -434,7 +489,7 @@ func (h *recoveryHandler) cursor(s *recoverySession, offset int) string {
 	copy(p[:16], s.id[:])
 	binary.BigEndian.PutUint64(p[16:24], uint64(s.expires))
 	binary.BigEndian.PutUint32(p[24:], uint32(offset))
-	return base64.RawURLEncoding.EncodeToString(append(p[:], h.mac(recoveryCursorDomain, []byte(s.symbol), []byte{0}, []byte(s.nonce), []byte{0}, p[:])...))
+	return base64.RawURLEncoding.EncodeToString(append(p[:], h.mac(h.cursorDomain, []byte(s.symbol), []byte{0}, []byte(s.nonce), []byte{0}, p[:])...))
 }
 
 func (h *recoveryHandler) parseCursor(symbol, nonce, token string) (id [16]byte, expires int64, offset int, ok bool) {
@@ -446,7 +501,7 @@ func (h *recoveryHandler) parseCursor(symbol, nonce, token string) (id [16]byte,
 		return
 	}
 	p := b[:recoveryCursorPayload]
-	if !hmac.Equal(h.mac(recoveryCursorDomain, []byte(symbol), []byte{0}, []byte(nonce), []byte{0}, p), b[recoveryCursorPayload:]) {
+	if !hmac.Equal(h.mac(h.cursorDomain, []byte(symbol), []byte{0}, []byte(nonce), []byte{0}, p), b[recoveryCursorPayload:]) {
 		return
 	}
 	copy(id[:], p[:16])
@@ -457,7 +512,7 @@ func (h *recoveryHandler) parseCursor(symbol, nonce, token string) (id [16]byte,
 
 func (h *recoveryHandler) respond(w http.ResponseWriter, raw []byte) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set(recoverySignatureHeader, hex.EncodeToString(h.mac(recoveryPageDomain, raw)))
+	w.Header().Set(recoverySignatureHeader, hex.EncodeToString(h.mac(h.pageDomain, raw)))
 	_, _ = w.Write(raw)
 }
 

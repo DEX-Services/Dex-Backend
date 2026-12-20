@@ -44,6 +44,9 @@ func InstallFuturesV2LabSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	if _, err = tx.Exec(ctx, futuresV2WindowDDL, pgx.QueryExecModeSimpleProtocol); err != nil {
 		return fmt.Errorf("install disposable wallet window schema: %w", err)
 	}
+	if _, err = tx.Exec(ctx, f2OrdinaryClearingDDL, pgx.QueryExecModeSimpleProtocol); err != nil {
+		return fmt.Errorf("install isolated ordinary clearing: %w", err)
+	}
 	return tx.Commit(ctx)
 }
 
@@ -211,6 +214,7 @@ BEGIN
       + COALESCE((SELECT sum(risk_raw::numeric+fee_raw::numeric+opening_raw::numeric) FROM public.futures_v2_orders WHERE user_id=uid),0)
       + COALESCE((SELECT sum(remaining_raw) FROM public.futures_v2_funding WHERE user_id=uid),0)
       + COALESCE((SELECT sum(remaining_raw) FROM public.futures_v2_window_funds WHERE user_id=uid),0)
+      + COALESCE((SELECT sum(remaining_raw) FROM public.futures_v2_ordinary_clearing WHERE user_id=uid),0)
    INTO held;
  IF held=0 THEN RETURN; END IF; -- wallets with no V2 custody retain V1 behavior
  SELECT "BI2XUSD","BI2XUSD_locked" INTO total,locked

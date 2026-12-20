@@ -134,12 +134,13 @@ type FuturesV2BookWatermark struct {
 	StateDigest     string `json:"stateDigest"`
 }
 type FuturesV2BookSnapshot struct {
-	Symbol          string                 `json:"symbol"`
-	ThroughSequence int64                  `json:"throughSequence"`
-	Watermark       FuturesV2BookWatermark `json:"watermark"`
-	Orders          []FuturesV2BookOrder   `json:"orders"`
-	Lots            []FuturesV2BookLot     `json:"lots"`
-	Receipts        []w.Receipt            `json:"receipts"`
+	Symbol          string                    `json:"symbol"`
+	ThroughSequence int64                     `json:"throughSequence"`
+	Watermark       FuturesV2BookWatermark    `json:"watermark"`
+	Orders          []FuturesV2BookOrder      `json:"orders"`
+	Lots            []FuturesV2BookLot        `json:"lots"`
+	Receipts        []w.Receipt               `json:"receipts"`
+	Restriction     *FuturesV2BookRestriction `json:"restriction,omitempty"`
 }
 
 type f2BookEvent struct {
@@ -163,6 +164,14 @@ func (s *FuturesV2Store) LoadBookRecovery(ctx context.Context, symbol string) (F
 }
 
 func (s *FuturesV2Store) loadBookRecovery(ctx context.Context, symbol string, maxEvents int) (FuturesV2BookSnapshot, error) {
+	return s.loadBookRecoveryMode(ctx, symbol, maxEvents, false)
+}
+
+func (s *FuturesV2Store) LoadRestrictedBookRecovery(ctx context.Context, symbol string) (FuturesV2BookSnapshot, error) {
+	return s.loadBookRecoveryMode(ctx, symbol, 100000, true)
+}
+
+func (s *FuturesV2Store) loadBookRecoveryMode(ctx context.Context, symbol string, maxEvents int, restricted bool) (FuturesV2BookSnapshot, error) {
 	var empty FuturesV2BookSnapshot
 	if !f2ID.MatchString(symbol) || maxEvents < 1 || maxEvents > 100000 {
 		return empty, w.ErrInvalid
@@ -172,8 +181,16 @@ func (s *FuturesV2Store) loadBookRecovery(ctx context.Context, symbol string, ma
 		return empty, e
 	}
 	defer tx.Rollback(ctx)
-	if e = f2CheckBookEvidence(ctx, tx, symbol); e != nil {
+	if e = f2CheckBookEvidenceMode(ctx, tx, symbol, restricted); e != nil {
 		return empty, e
+	}
+	var restriction *FuturesV2BookRestriction
+	if restricted {
+		v, err := s.readBookRestriction(ctx, tx, symbol)
+		if err != nil {
+			return empty, err
+		}
+		restriction = &v
 	}
 	rows, e := tx.Query(ctx, `SELECT b.sequence,b.effect_id,b.command,r.receipt,r.request_hash,b.recorded_at FROM futures_v2_book_events b
  JOIN futures_v2_receipts r USING(effect_id) WHERE b.symbol=$1 ORDER BY b.sequence LIMIT $2`, symbol, maxEvents+1)
@@ -211,7 +228,7 @@ func (s *FuturesV2Store) loadBookRecovery(ctx context.Context, symbol string, ma
 	if e = rows.Err(); e != nil {
 		return empty, e
 	}
-	out := FuturesV2BookSnapshot{Symbol: symbol, Orders: []FuturesV2BookOrder{}, Lots: []FuturesV2BookLot{}, Receipts: []w.Receipt{}}
+	out := FuturesV2BookSnapshot{Symbol: symbol, Restriction: restriction, Orders: []FuturesV2BookOrder{}, Lots: []FuturesV2BookLot{}, Receipts: []w.Receipt{}}
 	orders := map[string]f2ReplayOrder{}
 	lots := map[string]FuturesV2BookLot{}
 	for _, v := range events {
@@ -421,16 +438,32 @@ func f2CheckBookWallet(ctx context.Context, tx pgx.Tx, symbol string) error {
 	// Validate actual standard wallet coverage, not a second balance.
 	var short bool
 	if e := tx.QueryRow(ctx, `WITH scope AS (
- SELECT user_id FROM futures_v2_orders WHERE symbol=$1 UNION SELECT user_id FROM futures_v2_lots WHERE symbol=$1),
+ SELECT user_id FROM futures_v2_orders WHERE symbol=$1 UNION SELECT user_id FROM futures_v2_lots WHERE symbol=$1
+ UNION SELECT user_id FROM futures_v2_ordinary_clearing WHERE symbol=$1),
  buckets AS (
  SELECT user_id,(risk_raw::numeric+fee_raw+opening_raw) raw FROM futures_v2_orders
  UNION ALL SELECT user_id,(risk_raw::numeric+fee_raw) FROM futures_v2_lots
  UNION ALL SELECT user_id,remaining_raw::numeric FROM futures_v2_funding
- UNION ALL SELECT user_id,remaining_raw::numeric FROM futures_v2_window_funds),
+ UNION ALL SELECT user_id,remaining_raw::numeric FROM futures_v2_window_funds
+ UNION ALL SELECT user_id,remaining_raw::numeric FROM futures_v2_ordinary_clearing),
  owned AS (SELECT user_id,sum(raw) raw FROM buckets GROUP BY user_id)
  SELECT EXISTS(SELECT 1 FROM scope s LEFT JOIN owned o USING(user_id)
  LEFT JOIN user_balances b ON b.user_id=s.user_id AND b.market_type='FUTURES'
- WHERE b.user_id IS NULL OR b."BI2XUSD_locked"<COALESCE(o.raw,0) OR b."BI2XUSD"<b."BI2XUSD_locked")`, symbol).Scan(&short); e != nil {
+ WHERE b.user_id IS NULL OR b."BI2XUSD_locked"<COALESCE(o.raw,0) OR b."BI2XUSD"<b."BI2XUSD_locked")
+ OR EXISTS(SELECT 1 FROM futures_v2_ordinary_clearing p
+  JOIN user_balances b ON b.user_id=p.user_id AND b.market_type='FUTURES'
+  WHERE p.symbol=$1 AND (b."BI2XUSD_locked"<>p.remaining_raw
+    OR p.version<>1+(SELECT count(*) FROM futures_v2_ordinary_clearing_postings a WHERE a.symbol=p.symbol)
+    OR p.remaining_raw<>p.initial_raw::numeric+COALESCE(
+      (SELECT sum(a.delta_raw::numeric) FROM futures_v2_ordinary_clearing_postings a WHERE a.symbol=p.symbol),0)))
+ OR EXISTS(SELECT 1 FROM futures_v2_ordinary_clearing_postings j
+  JOIN futures_v2_ordinary_clearing p USING(symbol)
+  LEFT JOIN futures_v2_receipts r ON r.effect_id=j.effect_id
+  WHERE j.symbol=$1 AND (
+   r.receipt->>'status' IS DISTINCT FROM 'applied' OR r.receipt->>'kind' IS DISTINCT FROM 'execute'
+   OR r.receipt->>'symbol' IS DISTINCT FROM $1
+   OR 1<>(SELECT count(*) FROM futures_v2_cash_audit a WHERE a.effect_id=j.effect_id AND a.reason='ordinary-clearing-pnl'
+    AND a.user_id=p.user_id AND a.source_ref=p.source_ref AND a.total_delta_raw=j.delta_raw AND a.locked_delta_raw=j.delta_raw)))`, symbol).Scan(&short); e != nil {
 		return e
 	}
 	if short {
@@ -470,11 +503,15 @@ func (s *FuturesV2Store) CheckBookRecoveryWatermark(ctx context.Context, symbol 
 }
 
 func f2CheckBookEvidence(ctx context.Context, tx pgx.Tx, symbol string) error {
-	var intact, gap, pending bool
+	return f2CheckBookEvidenceMode(ctx, tx, symbol, false)
+}
+
+func f2CheckBookEvidenceMode(ctx context.Context, tx pgx.Tx, symbol string, restricted bool) error {
+	var intact, gap, pending, pendingIncident bool
 	// These V2 tables provide append-only evidence. An absent/disabled trigger
 	// invalidates recovery, even before a changed proof is observed. Database
 	// superusers/owners able to rewrite schema remain outside this trust model.
-	if e := tx.QueryRow(ctx, `SELECT count(*)=9 FROM (VALUES
+	if e := tx.QueryRow(ctx, `SELECT count(*)=10 FROM (VALUES
  ('public.futures_v2_book_events','f2_book_immutable'),
  ('public.futures_v2_receipts','futures_v2_immutable'),
  ('public.futures_v2_executions','futures_v2_immutable'),
@@ -483,7 +520,8 @@ func f2CheckBookEvidence(ctx context.Context, tx pgx.Tx, symbol string) error {
  ('public.futures_v2_window_gap_origins','f2_window_immutable'),
  ('public.futures_v2_window_gap_scopes','f2_window_immutable'),
  ('public.futures_v2_window_gap_rejections','f2_window_immutable'),
- ('public.futures_v2_window_gap_abandoned','f2_window_immutable')
+ ('public.futures_v2_window_gap_abandoned','f2_window_immutable'),
+ ('public.futures_v2_ordinary_clearing_postings','f2_ordinary_clearing_immutable')
  ) AS required(relation,name) JOIN pg_catalog.pg_trigger t
  ON t.tgrelid=to_regclass(required.relation) AND t.tgname=required.name
  WHERE t.tgenabled IN ('O','A') AND t.tgfoid=to_regprocedure('public.futures_v2_prevent_rewrite()')`).Scan(&intact); e != nil {
@@ -509,10 +547,10 @@ func f2CheckBookEvidence(ctx context.Context, tx pgx.Tx, symbol string) error {
    LEFT JOIN futures_v2_book_events b ON b.effect_id=x.effect_id AND b.symbol=$1
       AND b.command->>'kind'='execute' AND b.command->>'evidenceId'=v.evidence_id
    WHERE x.symbol=$1 AND x.proof_id LIKE 'execution:%' AND b.effect_id IS NULL)
- OR EXISTS (SELECT 1 FROM futures_v2_incidents WHERE symbol=$1 AND state='PENDING')`, symbol).Scan(&gap, &pending); e != nil {
+, EXISTS (SELECT 1 FROM futures_v2_incidents WHERE symbol=$1 AND state='PENDING')`, symbol).Scan(&gap, &pending, &pendingIncident); e != nil {
 		return e
 	}
-	if gap || pending {
+	if gap || pending || (pendingIncident && !restricted) {
 		return f2BookConflict("missing journal or unresolved matching proof / incident")
 	}
 	return nil
@@ -537,9 +575,10 @@ func f2ReadBookWatermark(ctx context.Context, tx pgx.Tx, symbol string) (Futures
  FROM futures_v2_lots l WHERE symbol=$1 ORDER BY lot_id COLLATE "C" LIMIT 100001
  ), e AS (SELECT coalesce(max(sequence),0) highest,count(*) n,coalesce(string_agg(digest,'' ORDER BY sequence),'') hashes FROM events),
  o AS (SELECT count(*) n,coalesce(string_agg(digest,'' ORDER BY order_id COLLATE "C"),'') hashes FROM orders),
- l AS (SELECT count(*) n,coalesce(string_agg(digest,'' ORDER BY lot_id COLLATE "C"),'') hashes FROM lots)
- SELECT e.highest,e.n,encode(sha256(convert_to(jsonb_build_array($1::text,e.hashes,o.hashes,l.hashes)::text,'UTF8')),'hex'),
- e.n<=100000 AND o.n<=100000 AND l.n<=100000 FROM e CROSS JOIN o CROSS JOIN l`, symbol).Scan(&out.ThroughSequence, &out.EventCount, &out.StateDigest, &sized)
+ l AS (SELECT count(*) n,coalesce(string_agg(digest,'' ORDER BY lot_id COLLATE "C"),'') hashes FROM lots),
+ p AS (SELECT coalesce((SELECT to_jsonb(c)::text FROM futures_v2_ordinary_clearing c WHERE symbol=$1),'') data)
+ SELECT e.highest,e.n,encode(sha256(convert_to(jsonb_build_array($1::text,e.hashes,o.hashes,l.hashes,p.data)::text,'UTF8')),'hex'),
+ e.n<=100000 AND o.n<=100000 AND l.n<=100000 FROM e CROSS JOIN o CROSS JOIN l CROSS JOIN p`, symbol).Scan(&out.ThroughSequence, &out.EventCount, &out.StateDigest, &sized)
 	if e != nil {
 		return FuturesV2BookWatermark{}, e
 	}

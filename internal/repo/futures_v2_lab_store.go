@@ -224,6 +224,13 @@ func (s *FuturesV2Store) wallet(ctx context.Context, tx pgx.Tx, user string, tot
 	if !s.allowed[user] {
 		return w.ErrConflict
 	}
+	dedicated, e := f2DedicatedClearingOwner(ctx, tx, user)
+	if e != nil {
+		return e
+	}
+	if dedicated != (reason == "ordinary-clearing-pnl") {
+		return w.ErrConflict
+	}
 	tag, e := tx.Exec(ctx, `UPDATE user_balances SET "BI2XUSD"="BI2XUSD"+$2::bigint, "BI2XUSD_locked"="BI2XUSD_locked"+$3::bigint, updated_at=now()
   WHERE user_id=$1 AND market_type='FUTURES' AND "BI2XUSD_locked"+$3::bigint>=0 AND "BI2XUSD"+$2::bigint>="BI2XUSD_locked"+$3::bigint`, user, total, locked)
 	if e != nil {
@@ -299,6 +306,13 @@ func (s *FuturesV2Store) reserve(ctx context.Context, tx pgx.Tx, c w.Command, r 
 		(c.Side != "LONG" && c.Side != "SHORT") || (c.Side == "LONG" && c.MaxPriceRaw != c.LimitPriceRaw) ||
 		c.EvidenceID != "" || c.IncidentID != "" || c.LotID != "" {
 		return w.ErrInvalid
+	}
+	dedicated, e := f2DedicatedClearingOwner(ctx, tx, c.UserID)
+	if e != nil {
+		return e
+	}
+	if dedicated {
+		return w.ErrConflict
 	}
 	gate, e := f2WindowRisk(ctx, tx, c.Symbol)
 	if e != nil {
