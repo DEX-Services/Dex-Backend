@@ -113,6 +113,8 @@ func (s *FuturesV2Store) Apply(ctx context.Context, c w.Command) (out w.Receipt,
 		err = s.execute(ctx, tx, c, &out)
 	case "recover":
 		err = s.recover(ctx, tx, c, &out)
+	case "release-unused":
+		err = s.releaseUnused(ctx, tx, c, &out)
 	default:
 		return out, w.ErrInvalid
 	}
@@ -126,6 +128,9 @@ func (s *FuturesV2Store) Apply(ctx context.Context, c w.Command) (out w.Receipt,
 	if _, err = tx.Exec(ctx, `INSERT INTO futures_v2_receipts(effect_id,request_hash,receipt) VALUES ($1,$2,$3)`, c.EffectID, hash[:], b); err != nil {
 		return out, err
 	}
+	if err = appendV2BookEvent(ctx, tx, c, out); err != nil {
+		return w.Receipt{}, err
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return w.Receipt{}, err
 	}
@@ -137,7 +142,7 @@ func f2MapError(err error) error {
 	switch {
 	case errors.Is(err, w.ErrInvalid), errors.Is(err, w.ErrConflict), errors.Is(err, w.ErrUnfunded), errors.Is(err, w.ErrUnavailable):
 		return err
-	case errors.Is(err, pgx.ErrNoRows):
+	case errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrFuturesV2ReleaseOff):
 		return w.ErrConflict
 	case errors.As(err, &pe) && (pe.Code == "23505" || pe.Code == "23514" || pe.Code == "23503"):
 		return w.ErrConflict
@@ -270,6 +275,18 @@ func (s *FuturesV2Store) reserve(ctx context.Context, tx pgx.Tx, c w.Command, r 
 		(c.Side != "LONG" && c.Side != "SHORT") || (c.Side == "LONG" && c.MaxPriceRaw != c.LimitPriceRaw) ||
 		c.EvidenceID != "" || c.IncidentID != "" || c.LotID != "" {
 		return w.ErrInvalid
+	}
+	var releaseInstalled bool
+	if err := tx.QueryRow(ctx, `SELECT to_regclass('public.futures_v2_release_manifest') IS NOT NULL`).Scan(&releaseInstalled); err != nil {
+		return err
+	}
+	if releaseInstalled {
+		if c.TimeInForce != "GTC" && c.TimeInForce != "IOC" {
+			return w.ErrInvalid
+		}
+		if err := RequireFuturesV2ReleaseAdmission(ctx, tx, c.UserID, c.Symbol, c.PolicyID); err != nil {
+			return err
+		}
 	}
 	p, e := f2LoadPolicy(ctx, tx, c.PolicyID)
 	if e != nil {

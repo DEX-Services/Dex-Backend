@@ -43,6 +43,7 @@ type Command struct {
 	MaxPriceRaw     int64  `json:"maxPriceRaw,omitempty"`
 	Leverage        int64  `json:"leverage,omitempty"`
 	Side            string `json:"side,omitempty"`
+	TimeInForce     string `json:"timeInForce,omitempty"`
 }
 
 type Receipt struct {
@@ -81,6 +82,9 @@ func (c Command) ValidateEnvelope() error {
 	if c.LotID != "" {
 		return ErrInvalid
 	}
+	if c.TimeInForce != "" && (c.Kind != "reserve" || (c.TimeInForce != "GTC" && c.TimeInForce != "IOC")) {
+		return ErrInvalid
+	}
 	switch c.Kind {
 	case "reserve":
 		if c.OrderID != "" && c.UserID != "" && c.PolicyID != "" && c.EvidenceID == "" && c.IncidentID == "" && c.ExpectedVersion == 0 &&
@@ -96,7 +100,7 @@ func (c Command) ValidateEnvelope() error {
 		if noMoney && c.EvidenceID != "" && c.ExpectedVersion == 0 && c.OrderID == "" && c.UserID == "" && c.PolicyID == "" {
 			return nil
 		}
-	case "recover":
+	case "recover", "release-unused":
 		if noMoney && c.IncidentID != "" && c.EvidenceID != "" && c.ExpectedVersion >= 1 && c.OrderID == "" && c.UserID == "" && c.PolicyID == "" {
 			return nil
 		}

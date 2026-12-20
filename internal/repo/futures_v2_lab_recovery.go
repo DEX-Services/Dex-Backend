@@ -103,6 +103,12 @@ func (s *FuturesV2Store) recover(ctx context.Context, tx pgx.Tx, c w.Command, r 
 	need := loss
 	for i := range rows {
 		x := &rows[i]
+		if need == 0 {
+			break
+		}
+		if x.kind == "profit" && !enabled {
+			continue
+		}
 		var att f2FundingEvidence
 		if e = f2Evidence(ctx, tx, x.id, "funding", &att); e != nil {
 			return e
@@ -133,6 +139,9 @@ func (s *FuturesV2Store) recover(ctx context.Context, tx pgx.Tx, c w.Command, r 
 			return w.ErrConflict
 		}
 		x.take = min(need, limit)
+		if x.take == 0 {
+			continue
+		}
 		if x.kind == "profit" {
 			r.RecoveredProfitRaw += x.take
 		} else {
@@ -151,8 +160,11 @@ func (s *FuturesV2Store) recover(ctx context.Context, tx pgx.Tx, c w.Command, r 
 		return e
 	}
 	for _, x := range rows {
-		// Actual unused funded profit or treasury allocation goes back
-		// to its original owner; only the reviewed capped amount is spent.
+		if x.take == 0 {
+			continue
+		}
+		// Unused part of a selected, verified source returns to that owner.
+		// Unselected escrow is untouched and requires its own proof and receipt.
 		if e = s.wallet(ctx, tx, x.user, -x.take, -x.remaining, "recovery-"+x.kind, x.id); e != nil {
 			return e
 		}
