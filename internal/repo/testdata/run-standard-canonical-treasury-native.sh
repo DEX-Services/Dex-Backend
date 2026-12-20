@@ -107,12 +107,74 @@ GRANT EXECUTE ON FUNCTION bitdx_v2_authority.dispatch_ordinary_owned_v1(text,big
 SQL
  export DEX_CANONICAL_OWNED_HTTP_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_owned_caller password=$ownedpass sslmode=verify-full sslrootcert=$work/server.crt"
  BITDX_NATIVE_STANDARD_OWNED_HTTP=1 go test -race -count=1 ./internal/api -run '^TestNativeCanonicalFuturesV2OwnedTransport$' -v
-elif [ "${BITDX_NATIVE_STANDARD_OWNED_AUTHORITY:-0}" = 1 ]; then
+elif [ "${BITDX_NATIVE_STANDARD_OWNED_AUTHORITY:-0}" = 1 ] || [ "${BITDX_NATIVE_STANDARD_PUBLICATION:-0}" = 1 ]; then
  psql -f internal/repo/sql/futures_v2_ordinary_recovery_snapshot_v1.sql
  psql -f internal/repo/sql/futures_v2_ordinary_owned_authority_v1.sql
  psql -f internal/repo/testdata/standard_canonical_owned_authority_native.sql
+ if [ "${BITDX_NATIVE_STANDARD_PUBLICATION:-0}" = 1 ]; then
+  psql -f internal/repo/sql/futures_v2_ordinary_publication_journal_v1.sql
+  publisherpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+  psql -v publisher_password="$publisherpass" -f internal/repo/testdata/standard_canonical_publication_journal_setup.sql
+  publisher_psql() {
+   PGPASSWORD="$publisherpass" "$pg/psql" -X -v ON_ERROR_STOP=1     "host=127.0.0.1 port=$port dbname=$dbname user=bitdx_fixture_publication_caller sslmode=verify-full sslrootcert=$work/server.crt" "$@"
+  }
+  publisher_psql -f internal/repo/testdata/standard_canonical_publication_journal_deny.sql
+  checked=$(psql -At -c "SELECT effect_id,encode(event_digest,'hex') FROM bitdx_v2_authority.ordinary_publication_events_v1")
+  eventid=${checked%%|*}
+  eventdigest=${checked#*|}
+  psql <<'SQL'
+SET ROLE bitdx_futures_v2_wallet_authority;
+INSERT INTO bitdx_v2_authority.ordinary_publication_attestations_v1
+ SELECT release_ref,release_epoch,symbol,dispatch_no,'fixture-destination-reconciler',effect_id,event_digest,
+  'fixture-destination-offset-17','fixture-independent-evidence-reviewer',
+  sha256('fixture-verified-native-attestation'::bytea)
+ FROM bitdx_v2_authority.ordinary_publication_events_v1;
+UPDATE bitdx_v2_authority.ordinary_publication_grants_v1 SET grant_epoch=2,
+ grant_digest=sha256('fixture-current-publication-token-v2'::bytea), approval_ref='fixture-publisher-expiry-test',
+ expires_at=clock_timestamp()+interval '3 seconds' WHERE symbol='BTC-BI2XUSD';
+SQL
+  if publisher_psql -v eid="$eventid" -v digest="$eventdigest" >"$work/publication-expired-commit.log" 2>&1 <<'SQL'
+\set VERBOSITY verbose
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT bitdx_v2_authority.ack_ordinary_publication_v1('canonical-fixture-release',11,'BTC-BI2XUSD',2,
+ sha256('fixture-current-publication-token-v2'::bytea),1,:'eid',decode(:'digest','hex'),
+ 'fixture-destination-offset-17',sha256('fixture-verified-native-attestation'::bytea));
+SELECT pg_sleep(3.1);
+COMMIT;
+SQL
+  then
+   echo 'expired publisher unexpectedly committed'; exit 1
+  fi
+  grep -q '"replayed": false' "$work/publication-expired-commit.log"
+  grep -q 'P8701: publication grant not current' "$work/publication-expired-commit.log"
+  echo 'PASS: publication grant expiry at actual COMMIT rolls back ack and cursor'
+  psql <<'SQL'
+SET ROLE bitdx_futures_v2_wallet_authority;
+UPDATE bitdx_v2_authority.ordinary_publication_grants_v1 SET grant_epoch=3,
+ grant_digest=sha256('fixture-current-publication-token-v3'::bytea),approval_ref='fixture-approved-publisher-3',
+ expires_at=clock_timestamp()+interval '5 minutes' WHERE symbol='BTC-BI2XUSD';
+SQL
+  publisher_psql -f internal/repo/testdata/standard_canonical_publication_journal_ack.sql
+ fi
  "$pg/pg_ctl" -D "$work/data" -m fast -w restart >/dev/null
  psql -f internal/repo/testdata/standard_canonical_owned_authority_restart_native.sql
+ if [ "${BITDX_NATIVE_STANDARD_PUBLICATION:-0}" = 1 ]; then
+  psql <<'SQL'
+SET ROLE bitdx_futures_v2_wallet_authority;
+UPDATE bitdx_v2_authority.ordinary_publication_grants_v1 SET grant_epoch=4,
+ grant_digest=sha256('fixture-current-publication-token-v4'::bytea),approval_ref='fixture-approved-publisher-4',
+ expires_at=clock_timestamp()+interval '5 minutes' WHERE symbol='BTC-BI2XUSD';
+SQL
+  publisher_psql -v event_id="$eventid" -v event_digest="$eventdigest"    -f internal/repo/testdata/standard_canonical_publication_journal_restart.sql
+  psql <<'SQL'
+DO $$ BEGIN
+ IF (SELECT count(*) FROM bitdx_v2_authority.ordinary_publication_acks_v1)<>1
+ OR (SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1)<>1
+ OR (SELECT acknowledged FROM bitdx_v2_authority.ordinary_publication_cursor_v1)<>1
+ THEN RAISE EXCEPTION 'publication replay duplicated canonical financial or delivery evidence'; END IF;
+END $$;
+SQL
+ fi
 elif [ "${BITDX_NATIVE_STANDARD_RECOVERY:-0}" = 1 ]; then
  psql -f internal/repo/sql/futures_v2_ordinary_recovery_snapshot_v1.sql
  readpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
