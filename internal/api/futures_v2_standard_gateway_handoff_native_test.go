@@ -194,9 +194,15 @@ func nativeGatewayHandoffSnapshot(t *testing.T, ctx context.Context, admin *pgxp
 		t.Fatal("native signed held lane expected an empty reconciled Book")
 	}
 	sum := sha256.Sum256([]byte(raw))
+	// Recovery accepts a bounded signed checkpoint even when the underlying
+	// independently approved wallet lease has a much longer lifetime.
+	end := forceTime.Add(5 * time.Minute)
+	if leaseEnd.Before(end) {
+		end = leaseEnd
+	}
 	manifest := repo.RecoveryManifest{Version: 1, Symbol: g.Contract, ReleaseRef: g.ReleaseRef, ReleaseEpoch: g.ReleaseEpoch,
 		Writer: g.Writer, Generation: generation, CheckpointRef: "fixture-owned-checkpoint", Sequence: 1, ApprovalRef: "fixture-held-lane-independent-recovery",
-		Product: "LIMIT_GTC", Currency: "BI2XUSD", IssuedAt: forceTime.UTC(), ExpiresAt: leaseEnd.UTC(), SnapshotSHA256: hex.EncodeToString(sum[:]), V1Drained: true}
+		Product: "LIMIT_GTC", Currency: "BI2XUSD", IssuedAt: forceTime.UTC(), ExpiresAt: end.UTC(), SnapshotSHA256: hex.EncodeToString(sum[:]), V1Drained: true}
 	canonical, e := json.Marshal(manifest)
 	if e != nil {
 		t.Fatal(e)
