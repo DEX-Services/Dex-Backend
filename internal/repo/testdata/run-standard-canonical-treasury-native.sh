@@ -93,7 +93,22 @@ export DEX_CANONICAL_TREASURY_TEST_DSN="host=127.0.0.1 port=$port dbname=$dbname
 export DEX_CANONICAL_TREASURY_OWNER_DSN="host=$work port=$port dbname=$dbname user=bitdx_fixture_owner sslmode=disable"
 export DEX_CANONICAL_TREASURY_TEST_DIR="$work"
 export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off
-if [ "${BITDX_NATIVE_STANDARD_TREASURY_HTTP:-0}" = 1 ]; then
+if [ "${BITDX_NATIVE_STANDARD_RECOVERY:-0}" = 1 ]; then
+ psql -f internal/repo/sql/futures_v2_ordinary_recovery_snapshot_v1.sql
+ readpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+ psql -v readpass="$readpass" <<'SQL'
+CREATE ROLE bitdx_futures_v2_recovery_caller LOGIN PASSWORD :'readpass';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_recovery_caller;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.read_ordinary_recovery_snapshot_v1(text,bigint,text,text,bigint,bytea,bigint,text)
+ TO bitdx_futures_v2_recovery_caller;
+INSERT INTO public.user_balances(user_id,market_type,"BI2XUSD","BI2XUSD_locked")
+ VALUES('fixture-recovery-trader','FUTURES',100000000,0),('fixture-recovery-seller','FUTURES',100000000,0);
+SQL
+ export DEX_CANONICAL_RECOVERY_TEST_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_recovery_caller password=$readpass sslmode=verify-full sslrootcert=$work/server.crt"
+ BITDX_NATIVE_STANDARD_RECOVERY=initial go test -race -count=1 ./internal/api -run '^TestNativeCanonicalFuturesV2Recovery$' -v
+ "$pg/pg_ctl" -D "$work/data" -m fast -w restart >/dev/null
+ BITDX_NATIVE_STANDARD_RECOVERY=reopen go test -race -count=1 ./internal/api -run '^TestNativeCanonicalFuturesV2Recovery$' -v
+elif [ "${BITDX_NATIVE_STANDARD_TREASURY_HTTP:-0}" = 1 ]; then
  psql -f internal/repo/sql/futures_v2_ordinary_treasury_capabilities_v1.sql
  psql <<'SQL'
 GRANT SELECT ON bitdx_v2_authority.ordinary_treasury_capabilities_v1 TO bitdx_futures_v2_treasury_caller;

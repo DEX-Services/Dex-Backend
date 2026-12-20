@@ -5,8 +5,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -41,18 +43,25 @@ type grantConfig struct {
 	ReleaseEpoch int64  `json:"releaseEpoch"`
 }
 
+type recoveryConfig struct {
+	Enabled             bool   `json:"enabled"`
+	DatabaseDSNFile     string `json:"databaseDSNFile"`
+	SignerPublicKeyFile string `json:"signerPublicKeyFile"`
+}
+
 type config struct {
-	Version         int           `json:"version"`
-	Enabled         bool          `json:"enabled"`
-	Listen          string        `json:"listen"`
-	ServerName      string        `json:"serverName"`
-	ServerURI       string        `json:"serverURI"`
-	CertificateFile string        `json:"certificateFile"`
-	PrivateKeyFile  string        `json:"privateKeyFile"`
-	ServerCAFile    string        `json:"serverCAFile"`
-	ClientCAFile    string        `json:"clientCAFile"`
-	DatabaseDSNFile string        `json:"databaseDSNFile"`
-	Grants          []grantConfig `json:"grants"`
+	Version         int             `json:"version"`
+	Enabled         bool            `json:"enabled"`
+	Listen          string          `json:"listen"`
+	ServerName      string          `json:"serverName"`
+	ServerURI       string          `json:"serverURI"`
+	CertificateFile string          `json:"certificateFile"`
+	PrivateKeyFile  string          `json:"privateKeyFile"`
+	ServerCAFile    string          `json:"serverCAFile"`
+	ClientCAFile    string          `json:"clientCAFile"`
+	DatabaseDSNFile string          `json:"databaseDSNFile"`
+	Grants          []grantConfig   `json:"grants"`
+	Recovery        *recoveryConfig `json:"recovery,omitempty"`
 }
 
 func main() {
@@ -85,6 +94,17 @@ func run(ctx context.Context, args []string, status io.Writer) error {
 		return err
 	}
 	defer authority.Close()
+	if cfg.Recovery != nil && cfg.Recovery.Enabled {
+		reader, endpoint, err := prepareRecovery(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		mux := http.NewServeMux()
+		mux.Handle(api.StandardFuturesV2RecoveryPath, endpoint)
+		mux.Handle("/", handler)
+		handler = mux
+	}
 	if args[0] == "check" {
 		fmt.Fprintln(status, "Futures V2 wallet TLS and read-only database admission checks passed; no listener opened")
 		return nil
@@ -241,7 +261,51 @@ func prepare(ctx context.Context, cfg config) (*repo.StandardV2SettlementRelease
 	return a, handler, tc, nil
 }
 
+func prepareRecovery(ctx context.Context, cfg config) (*repo.StandardV2RecoveryReader, http.Handler, error) {
+	bad := errors.New("Futures V2 private recovery trust or database authority is invalid")
+	dsn, err := databaseDSNForRole(cfg.Recovery.DatabaseDSNFile, repo.StandardV2RecoveryRole)
+	if err != nil {
+		return nil, nil, bad
+	}
+	raw, err := readProtectedFile(cfg.Recovery.SignerPublicKeyFile, 256, false)
+	if err != nil {
+		return nil, nil, bad
+	}
+	data := strings.TrimSpace(string(raw))
+	key, err := base64.StdEncoding.DecodeString(data)
+	if err != nil || len(key) != ed25519.PublicKeySize || base64.StdEncoding.EncodeToString(key) != data {
+		return nil, nil, bad
+	}
+	var names []string
+	var grants []api.StandardV2SettlementEndpointGrant
+	for _, g := range cfg.Grants {
+		names = append(names, g.Contract)
+		grants = append(grants, api.StandardV2SettlementEndpointGrant(g))
+	}
+	sort.Strings(names)
+	reader, err := repo.NewStandardV2RecoveryReader(ctx, dsn, repo.StandardV2WriteScope{
+		ReleaseRef: cfg.Grants[0].ReleaseRef, Epoch: cfg.Grants[0].ReleaseEpoch, SymbolsCSV: strings.Join(names, ","),
+	}, ed25519.PublicKey(key))
+	if err != nil {
+		return nil, nil, bad
+	}
+	if err = reader.Check(ctx); err != nil {
+		reader.Close()
+		return nil, nil, bad
+	}
+	handler, err := api.NewStandardV2RecoveryEndpoint(grants, reader.Read)
+	if err != nil {
+		reader.Close()
+		return nil, nil, bad
+	}
+	return reader, handler, nil
+}
+
 func databaseDSN(path string) (string, error) {
+	return databaseDSNForRole(path, "bitdx_futures_v2_settlement_caller")
+}
+
+func databaseDSNForRole(path, role string) (string, error) {
 	invalid := errors.New("Futures V2 wallet requires a protected, explicit verify-full database URL")
 	raw, err := readProtectedFile(path, 4096, true)
 	if err != nil {
@@ -249,7 +313,7 @@ func databaseDSN(path string) (string, error) {
 	}
 	raw = bytes.TrimSpace(raw)
 	u, err := url.Parse(string(raw))
-	if err != nil || u.Scheme != "postgresql" || u.User == nil || u.User.Username() != "bitdx_futures_v2_settlement_caller" ||
+	if err != nil || u.Scheme != "postgresql" || u.User == nil || u.User.Username() != role ||
 		u.Hostname() == "" || strings.ContainsAny(u.Host, ",/ \\") || !strings.HasPrefix(u.Path, "/") ||
 		len(u.Path) < 2 || strings.Contains(u.Path[1:], "/") || u.Fragment != "" || u.Opaque != "" {
 		return "", invalid
