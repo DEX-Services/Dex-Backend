@@ -1,5 +1,7 @@
 #!/bin/sh
 # Isolated cross-repo /order → mTLS wallet → PostgreSQL lifecycle test.
+# BITDX_STANDARD_OWNED_WALLET_FEES=1 selects independent synthetic fee/escrow policy.
+# Without that flag the same test exercises the no-fee baseline.
 set -eu
 umask 077
 base=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)

@@ -27,6 +27,7 @@ import (
 	wallet "github.com/dex/dex-backend/internal/futuresv2wire"
 	"github.com/dex/dex-backend/internal/repo"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -81,6 +82,25 @@ type nativeOwnedRequest struct {
 type nativeOwnedFixture struct {
 	admin *pgxpool.Pool
 	s     nativeOwnedScope
+	fees  bool
+}
+
+// Independently chosen test policy, never derived from a matcher command.
+// At the actual 25-BI2XUSD fill these rates both leave a quarter atom to
+// round up, proving each leg is separately rounded.
+const (
+	nativeOwnedMakerRate   int64 = 25_001
+	nativeOwnedTakerRate   int64 = 45_001
+	nativeOwnedReserveRate int64 = 2_000_000
+	nativeOwnedMakerFee    int64 = 6_251
+	nativeOwnedTakerFee    int64 = 11_251
+)
+
+func (x nativeOwnedFixture) cancelRelease() int64 {
+	if x.fees {
+		return 9_033_751
+	}
+	return 7_500_000
 }
 
 func nativeOwnedDigest(v any) string {
@@ -162,6 +182,13 @@ func (x nativeOwnedFixture) policy(ctx context.Context, p nativeOwnedPlace) (map
 	cmd := wallet.Command{Version: 2, Kind: "reserve", EffectID: "reserve-" + id, Symbol: nativeBookSymbol, OrderID: id,
 		UserID: p.Account, PolicyID: "fixture-owned-policy", QtyRaw: qty, LimitPriceRaw: 10_000_000_000, MaxPriceRaw: 10_000_000_000,
 		RiskRaw: qty / 10, Leverage: 10, Side: side, TimeInForce: "GTC"}
+	var maker, taker, reserve int64
+	if x.fees {
+		maker, taker, reserve = nativeOwnedMakerRate, nativeOwnedTakerRate, nativeOwnedReserveRate
+		notional := qty // exact fixture price 100 BI2XUSD; qty/rates are 8 decimal, cash 6 decimal
+		cmd.FeeRaw = (notional*reserve + 99_999_999) / 100_000_000
+		cmd.OpeningRaw = (notional*taker + 99_999_999) / 100_000_000
+	}
 	canon, _ := json.Marshal(cmd)
 	dig := sha256.Sum256(canon)
 	place, _ := json.Marshal(p)
@@ -177,13 +204,13 @@ func (x nativeOwnedFixture) policy(ctx context.Context, p nativeOwnedPlace) (map
 	(effect_id,release_ref,release_epoch,symbol,user_id,order_id,action,expected_version,command_digest,expires_at,source_ref,
 	policy_id,qty_raw,limit_raw,ceiling_raw,leverage,side,max_leverage,maker_rate,taker_rate,reserve_rate,maintenance_rate)
 	VALUES($1,$2,31,$3,$4,$5,'reserve',0,$6,clock_timestamp()+interval '5 minutes','fixture-signed-reserve',
-	$7,$8,$9,$9,10,$10,50,0,0,0,500000)`, cmd.EffectID, nativeBookRelease, nativeBookSymbol, p.Account, id, dig[:], cmd.PolicyID, qty, cmd.LimitPriceRaw, side); e != nil {
+	$7,$8,$9,$9,10,$10,50,$11,$12,$13,500000)`, cmd.EffectID, nativeBookRelease, nativeBookSymbol, p.Account, id, dig[:], cmd.PolicyID, qty, cmd.LimitPriceRaw, side, maker, taker, reserve); e != nil {
 		return nil, e
 	}
 	if e = tx.Commit(ctx); e != nil {
 		return nil, e
 	}
-	return map[string]any{"ID": cmd.PolicyID, "RiskRaw": cmd.RiskRaw, "MaxPriceRaw": cmd.MaxPriceRaw}, nil
+	return map[string]any{"ID": cmd.PolicyID, "RiskRaw": cmd.RiskRaw, "MaxPriceRaw": cmd.MaxPriceRaw, "FeeRaw": cmd.FeeRaw, "OpeningRaw": cmd.OpeningRaw}, nil
 }
 func (x nativeOwnedFixture) prove(ctx context.Context, f nativeOwnedFill, digest string) (map[string]any, error) {
 	if f.Scope != x.s || digest != nativeOwnedDigest(f) || f.Currency != "BI2XUSD" || f.PriceRaw != 10_000_000_000 || f.QtyRaw != 25_000_000 ||
@@ -229,7 +256,7 @@ func (x nativeOwnedFixture) cancelIntent(ctx context.Context, c wallet.Command, 
 	if e != nil {
 		return e
 	}
-	if o.Version != c.ExpectedVersion || o.Status != "PARTIALLY_FILLED" || o.HeldRaw != 7_500_000 || o.Filled != "0.25" || c.EffectID != "cancel-"+o.ID {
+	if o.Version != c.ExpectedVersion || o.Status != "PARTIALLY_FILLED" || o.HeldRaw != x.cancelRelease() || o.Filled != "0.25" || c.EffectID != "cancel-"+o.ID {
 		return errors.New("unexpected ordinary cancel intent")
 	}
 	d := sha256.Sum256(raw)
@@ -354,8 +381,17 @@ func runNativeStandardOwnedBookWallet(t *testing.T, ctx context.Context, admin *
 		!strings.HasPrefix(filepath.Base(filepath.Dir(path)), "bitdx-v2-book-probe-") || filepath.Base(path) != "matcher-book-probe" {
 		t.Fatal("not the owned temporary matcher probe")
 	}
-	for _, name := range []string{"testdata/standard_owned_book_interop_fixture.sql", "sql/futures_v2_ordinary_order_holds_v1.sql",
-		"sql/futures_v2_ordinary_opening_fill_v1.sql", "testdata/standard_owned_book_interop_binding.sql"} {
+	fees := os.Getenv("BITDX_STANDARD_OWNED_WALLET_FEES") == "1"
+	files := []string{"testdata/standard_owned_book_interop_fixture.sql", "sql/futures_v2_ordinary_order_holds_v1.sql",
+		"sql/futures_v2_ordinary_opening_fill_v1.sql"}
+	if fees {
+		files = append(files, "sql/futures_v2_ordinary_opening_fees_v1.sql")
+	}
+	files = append(files, "testdata/standard_owned_book_interop_binding.sql")
+	if fees {
+		files = append(files, "testdata/standard_owned_book_interop_fee_scope.sql")
+	}
+	for _, name := range files {
 		raw, e := os.ReadFile(filepath.Join("../repo", name))
 		if e != nil {
 			t.Fatal(e)
@@ -383,7 +419,7 @@ func runNativeStandardOwnedBookWallet(t *testing.T, ctx context.Context, admin *
 	runPhase := func(phase, trade string, generation int64) {
 		t.Helper()
 		s := nativeOwnedScope{Symbol: nativeBookSymbol, Release: nativeBookRelease, Writer: nativeBookWriter, Checkpoint: "native-owned-checkpoint", Epoch: generation}
-		x := nativeOwnedFixture{admin, s}
+		x := nativeOwnedFixture{admin: admin, s: s, fees: fees}
 		a, e := repo.NewStandardV2SettlementReleaseReader(ctx, dsn, repo.StandardV2WriteScope{ReleaseRef: s.Release, Epoch: 31, SymbolsCSV: s.Symbol})
 		if e != nil {
 			t.Fatal(e)
@@ -488,9 +524,21 @@ func runNativeStandardOwnedBookWallet(t *testing.T, ctx context.Context, admin *
 		defer bridge.Close()
 		go func() { _ = bridge.Serve(sock) }()
 
-		raw, e := json.Marshal(map[string]any{"origin": srv.URL, "walletUri": nativeSettlementWalletURI, "writerUri": nativeBookWriterURI,
+		cfg := map[string]any{"origin": srv.URL, "walletUri": nativeSettlementWalletURI, "writerUri": nativeBookWriterURI,
 			"symbol": s.Symbol, "writer": s.Writer, "epoch": s.Epoch, "leaseToken": nativeOwnedToken(s.Epoch),
-			"Phase": phase, "Release": s.Release, "Checkpoint": s.Checkpoint, "TradeID": trade})
+			"Phase": phase, "Release": s.Release, "Checkpoint": s.Checkpoint, "TradeID": trade}
+		if phase == "recover" {
+			var effect, evidence string
+			if e := admin.QueryRow(ctx, `SELECT effect_id,evidence_id FROM bitdx_v2_authority.ordinary_opening_fill_outbox_v1 WHERE trade_id=$1`, trade).Scan(&effect, &evidence); e != nil {
+				t.Fatal(e)
+			}
+			cfg["EffectID"], cfg["EvidenceID"] = effect, evidence
+			cfg["FeeRaw"] = int64(0)
+			if fees {
+				cfg["FeeRaw"] = nativeOwnedMakerFee + nativeOwnedTakerFee
+			}
+		}
+		raw, e := json.Marshal(cfg)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -507,9 +555,54 @@ func runNativeStandardOwnedBookWallet(t *testing.T, ctx context.Context, admin *
 		}
 		t.Logf("matcher phase %s: %s", phase, out)
 	}
+	verifyFees := func(checkSpending bool) {
+		t.Helper()
+		var maker, taker, escrow, revenue, treasury int64
+		var count, clearing int
+		e := admin.QueryRow(ctx, `SELECT
+			(SELECT buyer_fee_raw FROM bitdx_v2_authority.ordinary_opening_fee_receipts_v1),
+			(SELECT seller_fee_raw FROM bitdx_v2_authority.ordinary_opening_fee_receipts_v1),
+			(SELECT credited_raw::bigint FROM bitdx_v2_authority.ordinary_opening_fee_escrows_v1),
+			(SELECT (receipt->>'revenueRaw')::bigint FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1),
+			(SELECT remaining FROM bitdx_v2_authority.fixture_treasury),
+			(SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fee_receipts_v1),
+			(SELECT count(*) FROM bitdx_v2_authority.fixture_pockets)`).Scan(&maker, &taker, &escrow, &revenue, &treasury, &count, &clearing)
+		if e != nil || maker != nativeOwnedMakerFee || taker != nativeOwnedTakerFee ||
+			escrow != maker+taker || revenue != escrow || count != 1 || treasury != 50_000_001 || clearing != 0 {
+			t.Fatalf("fee escrow mismatch: maker=%d taker=%d escrow=%d revenue=%d treasury=%d feeReceipts=%d ordinaryClearing=%d (%v)",
+				maker, taker, escrow, revenue, treasury, count, clearing, e)
+		}
+		if !checkSpending {
+			return
+		}
+		assertDenied := func(role, sql, state string) {
+			t.Helper()
+			tx, e := admin.Begin(ctx)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer tx.Rollback(ctx)
+			if _, e = tx.Exec(ctx, "SET LOCAL ROLE "+role); e != nil {
+				t.Fatal(e)
+			}
+			var dbErr *pgconn.PgError
+			if _, e = tx.Exec(ctx, sql); !errors.As(e, &dbErr) || dbErr.Code != state {
+				t.Fatalf("escrow isolation expected %s for %s, got %v", state, role, e)
+			}
+		}
+		draw := "UPDATE bitdx_v2_authority.ordinary_opening_fee_escrows_v1 SET credited_raw=credited_raw-1 WHERE symbol='BTC-BI2XUSD'"
+		assertDenied("bitdx_futures_v2_settlement_caller", draw, "42501")
+		assertDenied("bitdx_futures_v2_treasury_caller", draw, "42501")
+		assertDenied("bitdx_futures_v2_wallet_authority", draw, "P8701")
+		// A real fixture allocation requiring one more atom than the
+		// Treasury holds still fails, although the separate escrow would
+		// cover it. No ordinary clearing pocket/receipt is created.
+		assertDenied("bitdx_futures_v2_treasury_caller", `SELECT bitdx_v2_authority.allocate_ordinary_treasury_v1(
+			'04f4317a-0c83-44e7-bbd5-e46a7dd5c618'::uuid,'admin','BTC-BI2XUSD','fixture-release-write-v1',31,50000002)`, "P8702")
+	}
 	readLedger := func(wantCancel bool) string {
 		t.Helper()
-		var pTotal, sTotal, pLocked, sLocked, position int64
+		var pTotal, sTotal, pLocked, sLocked, position, released int64
 		var matched, holdReceipts, fillReceipts, cancels int
 		var trade string
 		e := admin.QueryRow(ctx, `SELECT
@@ -522,16 +615,29 @@ func runNativeStandardOwnedBookWallet(t *testing.T, ctx context.Context, admin *
 		(SELECT count(*) FROM bitdx_v2_authority.ordinary_hold_receipts_v1),
 		(SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1),
 		(SELECT count(*) FROM bitdx_v2_authority.ordinary_hold_receipts_v1 WHERE (receipt->>'kind')='cancel'
-		 AND locked_before=10000000 AND locked_after=2500000),
-		(SELECT trade_id FROM bitdx_v2_authority.ordinary_opening_fill_outbox_v1)`).Scan(&pTotal, &sTotal, &pLocked, &sLocked, &position, &matched, &holdReceipts, &fillReceipts, &cancels, &trade)
-		wantLocked, wantHolds, wantCancelN := int64(10_000_000), 2, 0
-		if wantCancel {
-			wantLocked, wantHolds, wantCancelN = 2_500_000, 3, 1
+		 ),
+		(SELECT COALESCE(sum(locked_before-locked_after),0)::bigint FROM bitdx_v2_authority.ordinary_hold_receipts_v1 WHERE (receipt->>'kind')='cancel'),
+		(SELECT trade_id FROM bitdx_v2_authority.ordinary_opening_fill_outbox_v1)`).Scan(&pTotal, &sTotal, &pLocked, &sLocked, &position, &matched, &holdReceipts, &fillReceipts, &cancels, &released, &trade)
+		wantPTotal, wantSTotal := int64(80_000_000), int64(20_000_000)
+		wantLocked, wantPosition, wantReleased := int64(10_000_000), int64(2_500_000), int64(0)
+		wantHolds, wantCancelN := 2, 0
+		if fees {
+			wantPTotal -= nativeOwnedMakerFee
+			wantSTotal -= nativeOwnedTakerFee
+			wantLocked, wantPosition = 12_033_751, 3_000_000
 		}
-		if e != nil || pTotal != 80_000_000 || sTotal != 20_000_000 || pLocked != wantLocked || sLocked != 2_500_000 || position != 5_000_000 ||
-			matched != 1 || trade == "" || holdReceipts != wantHolds || fillReceipts != 1 || cancels != wantCancelN {
-			t.Fatalf("native owned ledger mismatch total=%d/%d locked=%d/%d lots=%d counts=%d/%d/%d/%d trade=%q: %v",
-				pTotal, sTotal, pLocked, sLocked, position, matched, holdReceipts, fillReceipts, cancels, trade, e)
+		if wantCancel {
+			wantReleased = wantLocked - wantPosition
+			wantLocked, wantHolds, wantCancelN = wantPosition, 3, 1
+		}
+		if e != nil || pTotal != wantPTotal || sTotal != wantSTotal || pLocked != wantLocked || sLocked != wantPosition ||
+			position != 2*wantPosition || matched != 1 || trade == "" || holdReceipts != wantHolds || fillReceipts != 1 ||
+			cancels != wantCancelN || released != wantReleased {
+			t.Fatalf("native owned ledger mismatch total=%d/%d locked=%d/%d lots=%d counts=%d/%d/%d/%d released=%d trade=%q: %v",
+				pTotal, sTotal, pLocked, sLocked, position, matched, holdReceipts, fillReceipts, cancels, released, trade, e)
+		}
+		if fees {
+			verifyFees(false)
 		}
 		return trade
 	}
@@ -568,6 +674,11 @@ func runNativeStandardOwnedBookWallet(t *testing.T, ctx context.Context, admin *
 	runPhase("recover", trade, 9)
 	if readLedger(true) != trade {
 		t.Fatal("cold exact replay changed ledger")
+	}
+	if fees {
+		verifyFees(true)
+		verifyFees(false)
+		t.Log("fee-bearing native partial: maker 0.006251, taker 0.011251, escrow 0.017502 BI2XUSD; exact cancel and cold replay; escrow debit and unfunded Treasury allocation denied")
 	}
 	t.Log("unseeded native /order → real PostgreSQL reserve and fill → exact owner cancel and lost ACK → PostgreSQL/matcher restart")
 }
