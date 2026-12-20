@@ -47,6 +47,9 @@ func InstallFuturesV2LabSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	if _, err = tx.Exec(ctx, f2OrdinaryClearingDDL, pgx.QueryExecModeSimpleProtocol); err != nil {
 		return fmt.Errorf("install isolated ordinary clearing: %w", err)
 	}
+	if _, err = tx.Exec(ctx, f2WriterLeaseDDL, pgx.QueryExecModeSimpleProtocol); err != nil {
+		return fmt.Errorf("install isolated matcher writer lease: %w", err)
+	}
 	return tx.Commit(ctx)
 }
 

@@ -71,6 +71,14 @@ func TestIsolatedLabFuturesV2WalletSubprocess(t *testing.T) {
 			t.Fatal("isolated exact window route registration failed")
 		}
 	}
+	if symbol := os.Getenv("BITDX_V2_WRITER_LEASE_SYMBOL"); symbol != "" {
+		if e = service.EnableWriterLease(ctx, symbol); e != nil {
+			t.Fatal("isolated writer lease scope provisioning failed")
+		}
+		if e = RegisterFuturesV2WriterLease(mux, service, secret, symbol); e != nil {
+			t.Fatal("isolated writer lease registration failed")
+		}
+	}
 	if os.Getenv("BITDX_V2_RELEASE_REHEARSAL") == "1" {
 		if e = repo.InstallFuturesV2BookRecovery(ctx, pool); e != nil {
 			t.Fatal("isolated journal installation failed")

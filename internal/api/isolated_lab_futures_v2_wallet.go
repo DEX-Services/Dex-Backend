@@ -50,7 +50,7 @@ func RegisterFuturesV2Wallet(mux *http.ServeMux, store FuturesV2WalletStore, sec
 	if value.Kind() == reflect.Pointer && value.IsNil() {
 		return errors.New("missing isolated Futures V2 wallet store")
 	}
-	return registerFuturesV2Wallet(mux, secret, func(ctx context.Context, c futuresv2wire.Command) (futuresv2wire.Receipt, error) {
+	return registerFuturesV2Wallet(mux, FuturesV2WalletPath, secret, func(ctx context.Context, c futuresv2wire.Command) (futuresv2wire.Receipt, error) {
 		if err := c.ValidateEnvelope(); err != nil {
 			return futuresv2wire.Receipt{}, err
 		}
@@ -79,7 +79,7 @@ func RegisterFuturesV2Wallet(mux *http.ServeMux, store FuturesV2WalletStore, sec
 // own trusted wallet service and independent synthetic service capability;
 // standard startup has no registration or environment activation path.
 func registerFuturesV2Wallet[Request any, Receipt any](
-	mux *http.ServeMux, secret string,
+	mux *http.ServeMux, path, secret string,
 	apply func(context.Context, Request) (Receipt, error),
 	classify func(error) FuturesV2ErrorKind,
 ) error {
@@ -87,7 +87,7 @@ func registerFuturesV2Wallet[Request any, Receipt any](
 		return errors.New("invalid isolated Futures V2 wallet configuration")
 	}
 	secretBytes := []byte(secret)
-	mux.HandleFunc(FuturesV2WalletPath, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		// Never infer an identity from Host, forwarding headers, cookies or JWT.
@@ -103,7 +103,7 @@ func registerFuturesV2Wallet[Request any, Receipt any](
 			futuresV2Error(w, 403, "forbidden")
 			return
 		}
-		if r.URL.Path != FuturesV2WalletPath || r.URL.EscapedPath() != FuturesV2WalletPath || r.URL.RawQuery != "" || r.URL.ForceQuery {
+		if r.URL.Path != path || r.URL.EscapedPath() != path || r.URL.RawQuery != "" || r.URL.ForceQuery {
 			futuresV2Error(w, 400, "invalid_request")
 			return
 		}
@@ -141,6 +141,14 @@ func registerFuturesV2Wallet[Request any, Receipt any](
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
+		proof, has, leaseErr := futuresV2WriterHeaders(r)
+		if leaseErr != nil || has && path != FuturesV2WalletPath {
+			futuresV2Error(w, 400, "invalid_request")
+			return
+		}
+		if has {
+			ctx = futuresv2wire.WithWriterLeaseProof(ctx, proof)
+		}
 		receipt, e := apply(ctx, request)
 		if e != nil {
 			switch classify(e) {

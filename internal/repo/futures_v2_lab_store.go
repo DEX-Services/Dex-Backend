@@ -87,6 +87,10 @@ func (s *FuturesV2Store) Apply(ctx context.Context, c w.Command) (out w.Receipt,
 	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(4518702111102)"); err != nil {
 		return out, err
 	}
+	epoch, e := f2RequireWriterLease(ctx, tx, c.Symbol)
+	if e != nil {
+		return out, e
+	}
 	var oldHash, rcpt []byte
 	err = tx.QueryRow(ctx, `SELECT request_hash,receipt FROM futures_v2_receipts WHERE effect_id=$1`, c.EffectID).Scan(&oldHash, &rcpt)
 	if err == nil {
@@ -97,6 +101,9 @@ func (s *FuturesV2Store) Apply(ctx context.Context, c w.Command) (out w.Receipt,
 			return out, w.ErrUnavailable
 		}
 		out.Replayed = true
+		if e = f2CheckWriterBeforeCommit(ctx, tx, c.Symbol, epoch); e != nil {
+			return w.Receipt{}, e
+		}
 		return out, tx.Commit(ctx)
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
@@ -154,6 +161,12 @@ func (s *FuturesV2Store) Apply(ctx context.Context, c w.Command) (out w.Receipt,
 			}
 			return w.Receipt{}, err
 		}
+	}
+	if e = f2AppendWriterEpoch(ctx, tx, c, epoch); e != nil {
+		return w.Receipt{}, e
+	}
+	if e = f2CheckWriterBeforeCommit(ctx, tx, c.Symbol, epoch); e != nil {
+		return w.Receipt{}, e
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return w.Receipt{}, err

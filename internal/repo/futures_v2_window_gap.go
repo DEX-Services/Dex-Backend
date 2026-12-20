@@ -219,6 +219,9 @@ func f2MatchAttemptHash(c w.Command) ([32]byte, error) {
 // with another process committing between rollback and recording.
 func (s *FuturesV2Store) recordGapRejection(ctx context.Context, c w.Command, hash [32]byte) {
 	_ = s.windowTx(ctx, func(tx pgx.Tx) error {
+		if _, e := f2RequireWriterLease(ctx, tx, c.Symbol); e != nil {
+			return e
+		}
 		_, e := tx.Exec(ctx, `INSERT INTO futures_v2_window_gap_rejections(evidence_id,effect_id,symbol,request_hash)
 		 SELECT $1,$2,$3,$4 WHERE NOT EXISTS(
 		  SELECT 1 FROM futures_v2_receipts WHERE effect_id=$2)
