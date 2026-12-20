@@ -8,7 +8,7 @@ CREATE FUNCTION bitdx_v2_authority.dispatch_ordinary_owned_v1(
  rel text,ep bigint,book text,gen bigint,writer text,lease_hash bytea,
  action text,approval text,account text,client_id_arg text,oid text,version_arg bigint,gate_hash bytea,payload bytea)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,bitdx_v2_authority,pg_temp AS $dispatch$
-DECLARE reply jsonb; checkpoint text; sealed text;
+DECLARE reply jsonb; checkpoint text; sealed text; durable_digest bytea; durable_generation bigint;
 BEGIN
  IF current_setting('transaction_isolation')<>'serializable' OR current_setting('transaction_read_only')<>'off' THEN
   RAISE EXCEPTION 'serializable private owned authority required' USING ERRCODE='P8703'; END IF;
@@ -24,7 +24,21 @@ BEGIN
       OR oid IS DISTINCT FROM convert_from(payload,'UTF8')::jsonb->>'orderId' THEN
     RAISE EXCEPTION 'independent gateway ticket ownership required' USING ERRCODE='P8701'; END IF;
    reply:=bitdx_v2_authority.admit_ordinary_owned_place_v1(rel,ep,book,gen,writer,lease_hash,gate_hash,approval,payload);
-   RETURN jsonb_build_object('receipt',reply);
+   -- Bind the transport to the immutable custody receipt, never the active
+   -- caller generation or a digest merely echoed from this request.
+   SELECT r.command_digest,r.generation INTO STRICT durable_digest,durable_generation
+   FROM bitdx_v2_authority.ordinary_owned_place_admissions_v1 p
+   JOIN bitdx_v2_authority.ordinary_hold_receipts_v1 r ON r.effect_id=p.reserve_effect_id
+      AND r.order_id=p.order_id AND r.user_id=p.account_id AND r.symbol=p.symbol
+      AND r.release_ref=p.release_ref AND r.release_epoch=p.release_epoch
+      AND r.command_digest=p.command_digest AND r.generation=p.generation
+      AND r.writer_id=p.writer_id AND r.token_digest=p.token_digest
+   WHERE p.order_id=oid AND p.approval_id=approval AND p.account_id=account AND p.client_order_id=client_id_arg
+     AND p.release_ref=rel AND p.release_epoch=ep AND p.symbol=book
+     AND r.command_digest=sha256(payload) AND r.effect_id=reply->>'effectId'
+     AND r.receipt=jsonb_set(reply,'{replayed}','false'::jsonb);
+   RETURN jsonb_build_object('receipt',reply||jsonb_build_object(
+      'commandDigest',encode(durable_digest,'hex'),'writerEpoch',durable_generation));
  WHEN 'seal' THEN
    IF approval IS NOT NULL OR gate_hash IS NOT NULL OR payload IS NOT NULL OR account IS NULL OR client_id_arg IS NULL
       OR oid IS NULL OR version_arg IS NULL OR version_arg<1 THEN

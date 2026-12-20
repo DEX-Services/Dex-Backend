@@ -39,8 +39,10 @@ It neither funds wallets nor installs DDL/grants on startup.
   checks the digest against independently authorized approval facts. No
   route/operation creates or asserts authentic approvals from a browser
   claim. No ticket is accepted for seal or prepare.
-- `admit` returns an exact durable reserve receipt and order is still
-  pending; `seal` reads exact owned order/account/client/version and returns
+- `admit` returns the exact durable reserve receipt with nested
+  `receipt.commandDigest` (SHA-256 hex of original canonical reserve bytes) and
+  `receipt.writerEpoch` (original writer generation, even on exact retry under
+  a newer current generation). It does not declare the order placed or published; `seal` reads exact owned order/account/client/version and returns
   the acknowledged canonical resting or terminal outcome; `prepare`
   returns the deterministic effect/evidence/candidate digest and exact
   replay flag. This does not apply the trade. Wallet settlement is separate

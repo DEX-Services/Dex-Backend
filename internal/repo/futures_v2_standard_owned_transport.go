@@ -36,8 +36,17 @@ type StandardV2OwnedPreparation struct {
 	CandidateDigest string `json:"candidateDigest"`
 	Replayed        bool   `json:"replayed"`
 }
+
+// StandardV2OwnedReceipt binds the reserve to its exact durable command and
+// original writer generation, which can precede the caller on exact replay.
+type StandardV2OwnedReceipt struct {
+	w.Receipt
+	CommandDigest string `json:"commandDigest"`
+	WriterEpoch   int64  `json:"writerEpoch"`
+}
+
 type StandardV2OwnedReply struct {
-	Receipt     *w.Receipt                  `json:"receipt,omitempty"`
+	Receipt     *StandardV2OwnedReceipt     `json:"receipt,omitempty"`
 	Outcome     string                      `json:"outcome,omitempty"`
 	OrderID     string                      `json:"orderId,omitempty"`
 	Version     int64                       `json:"version,omitempty"`
@@ -112,7 +121,7 @@ func (s *StandardV2OwnedAuthorityClient) Dispatch(ctx context.Context, id Standa
 	var payload, gateHash []byte
 	var cmd w.Command
 	var candidate ownedTransportCandidate
-	var candidateHash [32]byte
+	var commandHash, candidateHash [32]byte
 	switch in.Operation {
 	case "admit":
 		if in.Version != 0 || !recoveryID.MatchString(in.ApprovalID) || !recoveryID.MatchString(in.Account) ||
@@ -123,6 +132,7 @@ func (s *StandardV2OwnedAuthorityClient) Dispatch(ctx context.Context, id Standa
 			return out, ErrStandardV2WriteInvalid
 		}
 		approval, account, client, order, payload = in.ApprovalID, in.Account, in.ClientID, in.OrderID, in.Payload
+		commandHash = sha256.Sum256(payload)
 		d := sha256.Sum256([]byte(gate))
 		gateHash = d[:]
 	case "seal":
@@ -177,6 +187,8 @@ func (s *StandardV2OwnedAuthorityClient) Dispatch(ctx context.Context, id Standa
 		r := out.Receipt
 		ok = r != nil && out.Outcome == "" && out.OrderID == "" && out.Version == 0 && out.Preparation == nil &&
 			r.EffectID == cmd.EffectID && r.Symbol == cmd.Symbol && r.Kind == "reserve" && r.Version == 1 && r.Status == "applied" &&
+			r.CommandDigest == hex.EncodeToString(commandHash[:]) && r.WriterEpoch > 0 && r.WriterEpoch <= id.Generation &&
+			(r.Replayed || r.WriterEpoch == id.Generation) &&
 			r.EvidenceID == "" && r.IncidentID == "" && r.WindowID == "" && r.RevenueRaw == 0 && r.RecoveredProfitRaw == 0 &&
 			r.TreasuryRaw == 0 && r.UnfundedRaw == 0
 	case "seal":

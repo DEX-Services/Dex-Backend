@@ -59,7 +59,7 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 		t.Fatal("not the fixture PostgreSQL data")
 	}
 	const symbol, release, writer, uri = "BTC-BI2XUSD", "canonical-fixture-release", "wallet-fixture-writer", "spiffe://fixture.local/owned-transport"
-	const token = "fixture-current-owned-writer-token"
+	const token, nextToken = "fixture-current-owned-writer-token", "fixture-next-owned-writer-token-0001"
 	const ep, gen = 11, 14
 	authority, e := repo.NewStandardV2OwnedAuthorityClient(ctx, dsn, repo.StandardV2WriteScope{ReleaseRef: release, Epoch: ep, SymbolsCSV: symbol})
 	if e != nil {
@@ -96,7 +96,11 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("X-BitDx-Writer", writer)
 		r.Header.Set("X-BitDx-Writer-Epoch", strconv.Itoa(generation))
-		r.Header.Set("X-BitDx-Lease-Token", token)
+		lease := token
+		if generation == gen+1 {
+			lease = nextToken
+		}
+		r.Header.Set("X-BitDx-Lease-Token", lease)
 		if ticket != "" {
 			r.Header.Set("X-BitDx-Gateway-Ticket", ticket)
 		}
@@ -144,7 +148,10 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	}
 	fresh := use(srv, client, maker, tkt(maker.ApprovalID), gen, nil, 200)
 	retry := use(srv, client, maker, tkt(maker.ApprovalID), gen, nil, 200)
-	if fresh.Receipt == nil || fresh.Receipt.Replayed || retry.Receipt == nil || !retry.Receipt.Replayed || fresh.Receipt.EffectID != retry.Receipt.EffectID {
+	makerDigest := sha256.Sum256(maker.Payload)
+	if fresh.Receipt == nil || fresh.Receipt.Replayed || retry.Receipt == nil || !retry.Receipt.Replayed ||
+		fresh.Receipt.EffectID != retry.Receipt.EffectID || fresh.Receipt.WriterEpoch != gen || retry.Receipt.WriterEpoch != gen ||
+		fresh.Receipt.CommandDigest != hex.EncodeToString(makerDigest[:]) || retry.Receipt.CommandDigest != fresh.Receipt.CommandDigest {
 		t.Fatal("native owned admission retry did not return same receipt")
 	}
 	seal := func(in repo.StandardV2OwnedRequest, v int64) repo.StandardV2OwnedRequest {
@@ -211,11 +218,37 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	if got := use(srv, client, seal(taker, 2), "", gen, nil, 200); got.Outcome != "FILLED" {
 		t.Fatal("taker seal not canonical")
 	}
-	if _, e = admin.Exec(ctx, `UPDATE bitdx_v2_authority.ordinary_hold_leases_v1 SET active=false WHERE symbol=$1`, symbol); e != nil {
+	nextLease := sha256.Sum256([]byte(nextToken))
+	if _, e = admin.Exec(ctx, `UPDATE bitdx_v2_authority.ordinary_hold_leases_v1 SET generation=$2,token_digest=$3 WHERE symbol=$1`, symbol, gen+1, nextLease[:]); e != nil {
 		t.Fatal(e)
 	}
 	use(srv, client, maker, tkt(maker.ApprovalID), gen, nil, 409)
-	use(srv, client, seal(taker, 2), "", gen, nil, 409)
+	// Rebuild the private endpoint and PostgreSQL client before retrying under
+	// the new lease. The original reserve has already partially filled.
+	nextAuthority, e := repo.NewStandardV2OwnedAuthorityClient(ctx, dsn, repo.StandardV2WriteScope{ReleaseRef: release, Epoch: ep, SymbolsCSV: symbol})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer nextAuthority.Close()
+	originalAuthority := authority
+	authority = nextAuthority
+	restarted, restartedClient := server(uri)
+	originalAuthority.Close()
+	actual := use(restarted, restartedClient, maker, tkt(maker.ApprovalID), gen+1, nil, 200).Receipt
+	if actual == nil || *actual != *retry.Receipt {
+		t.Fatalf("next generation did not receive original reserve proof: %#v", actual)
+	}
+	var durableDigest string
+	var durableGeneration int
+	if e = admin.QueryRow(ctx, `SELECT encode(command_digest,'hex'),generation FROM bitdx_v2_authority.ordinary_hold_receipts_v1 WHERE effect_id=$1`, actual.EffectID).
+		Scan(&durableDigest, &durableGeneration); e != nil || durableDigest != actual.CommandDigest || int64(durableGeneration) != actual.WriterEpoch {
+		t.Fatal("transport metadata differs from its immutable custody receipt", e)
+	}
+	if _, e = admin.Exec(ctx, `UPDATE bitdx_v2_authority.ordinary_hold_leases_v1 SET active=false WHERE symbol=$1`, symbol); e != nil {
+		t.Fatal(e)
+	}
+	use(restarted, restartedClient, maker, tkt(maker.ApprovalID), gen+1, nil, 409)
+	use(restarted, restartedClient, seal(taker, 2), "", gen+1, nil, 409)
 	var holds, proofs, receipts, events int
 	if e = admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM bitdx_v2_authority.ordinary_hold_receipts_v1),
 	 (SELECT count(*) FROM bitdx_v2_authority.ordinary_owned_opening_preparations_v1),
