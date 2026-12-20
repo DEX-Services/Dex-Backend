@@ -3,6 +3,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -36,8 +37,7 @@ type IsolatedLabProfitCapConfig struct {
 // RegisterIsolatedLabProfitCap is deliberately not invoked by server startup.
 // Only an explicitly assembled, lab-tagged local gateway exposes this route.
 func RegisterIsolatedLabProfitCap(mux *http.ServeMux, session *Server, roles IsolatedLabAdminProfileLookup, cfg IsolatedLabProfitCapConfig) error {
-	if mux == nil || session == nil || session.JWT == nil || roles == nil || !localLabOrigin(cfg.Origin) ||
-		!localLabSocket(cfg.UnixSocket) || len(cfg.ServiceToken) < 32 || len(cfg.ServiceToken) > 256 ||
+	if !localLabSocket(cfg.UnixSocket) || len(cfg.ServiceToken) < 32 || len(cfg.ServiceToken) > 256 ||
 		strings.ContainsAny(cfg.ServiceToken, " \t\r\n") {
 		return errors.New("invalid isolated-lab admin gateway configuration")
 	}
@@ -50,17 +50,58 @@ func RegisterIsolatedLabProfitCap(mux *http.ServeMux, session *Server, roles Iso
 		return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", cfg.UnixSocket)
 	}, DisableKeepAlives: true}
 	client := &http.Client{Transport: transport, Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return registerIsolatedLabCapRoute(mux, session, roles, cfg.Origin, func(w http.ResponseWriter, r *http.Request, actor string, body []byte) {
+		up, err := http.NewRequestWithContext(r.Context(), r.Method, labCapUpstream, bytes.NewReader(body))
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "lab policy unavailable")
+			return
+		}
+		up.Header.Set("Authorization", "Lab-Service "+cfg.ServiceToken)
+		up.Header.Set("X-BitDx-Lab-Actor", actor)
+		if r.Method == http.MethodPut {
+			up.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(up)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "lab policy unavailable")
+			return
+		}
+		defer resp.Body.Close()
+		switch resp.StatusCode {
+		case http.StatusOK:
+			ct, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+			out, readErr := io.ReadAll(io.LimitReader(resp.Body, 4097))
+			if err != nil || ct != "application/json" || readErr != nil || len(out) > 4096 {
+				writeError(w, http.StatusServiceUnavailable, "invalid lab policy response")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(out)
+		case http.StatusBadRequest:
+			writeError(w, http.StatusBadRequest, "invalid cap request")
+		case http.StatusConflict:
+			writeError(w, http.StatusConflict, "cap policy version or request conflict")
+		default:
+			writeError(w, http.StatusServiceUnavailable, "lab policy unavailable")
+		}
+	})
+}
+
+func registerIsolatedLabCapRoute(mux *http.ServeMux, session *Server, roles IsolatedLabAdminProfileLookup, origin string, serve func(http.ResponseWriter, *http.Request, string, []byte)) error {
+	if mux == nil || session == nil || session.JWT == nil || roles == nil || !localLabOrigin(origin) || serve == nil {
+		return errors.New("invalid isolated-lab admin gateway configuration")
+	}
 	mux.HandleFunc(IsolatedLabProfitCapPath, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Vary", "Origin")
 		origins := r.Header.Values("Origin")
-		if len(origins) > 1 || (len(origins) == 1 && origins[0] != cfg.Origin) {
+		if len(origins) > 1 || (len(origins) == 1 && origins[0] != origin) {
 			writeError(w, http.StatusForbidden, "origin not allowed")
 			return
 		}
 		if len(origins) == 1 {
-			w.Header().Set("Access-Control-Allow-Origin", cfg.Origin)
+			w.Header().Set("Access-Control-Allow-Origin", origin)
 		}
 		if r.Method == http.MethodOptions {
 			method := r.Header.Get("Access-Control-Request-Method")
@@ -117,7 +158,7 @@ func RegisterIsolatedLabProfitCap(mux *http.ServeMux, session *Server, roles Iso
 			writeError(w, http.StatusForbidden, "not authorized")
 			return
 		}
-		var body io.Reader
+		var body []byte
 		if r.Method == http.MethodPut {
 			ct, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 			if err != nil || ct != "application/json" {
@@ -132,41 +173,9 @@ func RegisterIsolatedLabProfitCap(mux *http.ServeMux, session *Server, roles Iso
 				writeError(w, http.StatusBadRequest, "invalid request body")
 				return
 			}
-			body = strings.NewReader(string(buf))
+			body = buf
 		}
-		up, err := http.NewRequestWithContext(r.Context(), r.Method, labCapUpstream, body)
-		if err != nil {
-			writeError(w, http.StatusServiceUnavailable, "lab policy unavailable")
-			return
-		}
-		up.Header.Set("Authorization", "Lab-Service "+cfg.ServiceToken)
-		up.Header.Set("X-BitDx-Lab-Actor", claims.UserID)
-		if r.Method == http.MethodPut {
-			up.Header.Set("Content-Type", "application/json")
-		}
-		resp, err := client.Do(up)
-		if err != nil {
-			writeError(w, http.StatusServiceUnavailable, "lab policy unavailable")
-			return
-		}
-		defer resp.Body.Close()
-		switch resp.StatusCode {
-		case http.StatusOK:
-			ct, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-			out, readErr := io.ReadAll(io.LimitReader(resp.Body, 4097))
-			if err != nil || ct != "application/json" || readErr != nil || len(out) > 4096 {
-				writeError(w, http.StatusServiceUnavailable, "invalid lab policy response")
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(out)
-		case http.StatusBadRequest:
-			writeError(w, http.StatusBadRequest, "invalid cap request")
-		case http.StatusConflict:
-			writeError(w, http.StatusConflict, "cap policy version or request conflict")
-		default:
-			writeError(w, http.StatusServiceUnavailable, "lab policy unavailable")
-		}
+		serve(w, r, claims.UserID, body)
 	})
 	return nil
 }

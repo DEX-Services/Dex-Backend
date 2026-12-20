@@ -63,6 +63,11 @@ func TestIsolatedLabFuturesV2WalletSubprocess(t *testing.T) {
 	if e = RegisterFuturesV2Wallet(mux, service, secret); e != nil {
 		t.Fatal("isolated native wallet registration failed")
 	}
+	if symbol := os.Getenv("BITDX_V2_WINDOW_RISK_SYMBOL"); symbol != "" {
+		if e = RegisterFuturesV2WindowRisk(mux, service, secret, symbol); e != nil {
+			t.Fatal("isolated window risk route registration failed")
+		}
+	}
 	if os.Getenv("BITDX_V2_RELEASE_REHEARSAL") == "1" {
 		if e = repo.InstallFuturesV2BookRecovery(ctx, pool); e != nil {
 			t.Fatal("isolated journal installation failed")
