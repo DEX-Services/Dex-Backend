@@ -46,7 +46,7 @@ INSERT INTO public.user_balances(user_id,market_type,"BI2XUSD","BI2XUSD_locked")
 SQL
 psql -f internal/repo/sql/futures_v2_ordinary_order_holds_v1.sql
 psql -f internal/repo/sql/futures_v2_ordinary_opening_fill_v1.sql
-if [ "${BITDX_TEST_OPENING_FEE_ESCROW:-0}" = 1 ]; then
+if [ "${BITDX_TEST_OPENING_FEE_ESCROW:-0}" = 1 ] || [ "${BITDX_TEST_PAIRED_CLOSE:-0}" = 1 ]; then
  psql <<'SQL'
 GRANT UPDATE("BI2XUSD") ON public.user_balances TO bitdx_futures_v2_wallet_authority;
 SQL
@@ -144,5 +144,23 @@ SQL
  psql -f internal/repo/testdata/standard_order_opening_fee_partial_native.sql
  "$pg/pg_ctl" -D "$work/data" -m fast -w restart >/dev/null
  psql -f internal/repo/testdata/standard_order_opening_fee_restart_native.sql
+fi
+if [ "${BITDX_TEST_PAIRED_CLOSE:-0}" = 1 ]; then
+ psql -f internal/repo/sql/futures_v2_ordinary_paired_close_v1.sql
+ psql -f internal/repo/testdata/standard_paired_close_native.sql
+ if psql >"$work/unauthorized-close-pool.log" 2>&1 <<'SQL'
+\set VERBOSITY verbose
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SET LOCAL ROLE bitdx_futures_v2_wallet_authority;
+UPDATE bitdx_v2_authority.ordinary_close_pools_v1 SET principal_raw=principal_raw+1 WHERE symbol='BTC-BI2XUSD';
+COMMIT;
+SQL
+ then
+  cat "$work/unauthorized-close-pool.log"; echo 'naked clearing pool credit admitted COMMIT' >&2; exit 1
+ fi
+ grep -q 'P8701: ordinary pool commit custody does not reconcile' "$work/unauthorized-close-pool.log"
+ echo 'PASS: actual COMMIT denied clearing bookkeeping credit without actual funds and a paired close receipt'
+ "$pg/pg_ctl" -D "$work/data" -m fast -w restart >/dev/null
+ psql -f internal/repo/testdata/standard_paired_close_restart_native.sql
 fi
 echo 'Native standard order-hold candidate passes (isolated Unix socket; no live or external database)'
