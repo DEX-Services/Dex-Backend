@@ -17,7 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func runNativeBI2XHeldOwnedCancel(t *testing.T, ctx context.Context, admin *pgxpool.Pool, id StandardV2WriteIdentity, cp, runtime string, order ownedTransportLeg, work string) {
+func runNativeBI2XHeldOwnedCancel(t *testing.T, ctx context.Context, admin *pgxpool.Pool, id StandardV2WriteIdentity, cp, runtime string, order ownedTransportLeg, work string) func(string) {
 	t.Helper()
 	p := BI2XHeldCancelPins{HeldOnly: true, CheckpointRef: cp, RuntimeDigest: runtime}
 	scope := StandardV2WriteScope{ReleaseRef: id.ReleaseRef, Epoch: id.ReleaseEpoch, SymbolsCSV: id.Symbol}
@@ -120,7 +120,7 @@ func runNativeBI2XHeldOwnedCancel(t *testing.T, ctx context.Context, admin *pgxp
 		pending.FilledBeforeRaw != 100_000_000 || pending.PositionHoldBeforeRaw != 20_000_000 {
 		t.Fatal("resolve changed money or incorrect original remainder", pending, e)
 	}
-	nativeHTTP := func(expectReplay bool) {
+	nativeHTTP := func(pins BI2XHeldCancelPins, expectReplay bool) {
 		t.Helper()
 		probe := filepath.Join(work, "bi2x-shared-https-probe")
 		f, err := os.Lstat(probe)
@@ -132,7 +132,7 @@ func runNativeBI2XHeldOwnedCancel(t *testing.T, ctx context.Context, admin *pgxp
 			Pins         BI2XHeldCancelPins
 			Input        StandardFuturesV2CancelInput
 			ExpectReplay bool
-		}{id, p, input, expectReplay})
+		}{id, pins, input, expectReplay})
 		if err != nil || os.WriteFile(filepath.Join(work, "bi2x-shared-cancel-evidence.json"), payload, 0600) != nil {
 			t.Fatal("failed writing owned isolated cancellation input", err)
 		}
@@ -143,7 +143,7 @@ func runNativeBI2XHeldOwnedCancel(t *testing.T, ctx context.Context, admin *pgxp
 			t.Logf("%s", out)
 		}
 	}
-	nativeHTTP(false)
+	nativeHTTP(p, false)
 	applied, e := x.Apply(ctx, id, input)
 	if e != nil || !ValidOwnedCancelResult(input, applied) || !applied.Receipt.Replayed || applied.ReleasedRaw != 20_000_000 ||
 		applied.PositionHoldBeforeRaw != 20_000_000 || applied.PositionHoldAfterRaw != 20_000_000 || applied.WalletTotalAfterRaw != 100_000_000 {
@@ -158,7 +158,6 @@ func runNativeBI2XHeldOwnedCancel(t *testing.T, ctx context.Context, admin *pgxp
 		t.Fatalf("cold BI2X cancellation restart: %v %s", e, output)
 	}
 	admin.Reset()
-	nativeHTTP(true)
 	recovered, e := newRole(false, p).Apply(ctx, id, input)
 	again, f := newRole(true, p).Apply(ctx, id, input)
 	applied.Receipt.Replayed = true
@@ -178,4 +177,9 @@ func runNativeBI2XHeldOwnedCancel(t *testing.T, ctx context.Context, admin *pgxp
 		t.Fatal("BI2X cancel repeated or lost position collateral", e)
 	}
 	t.Log("BI2X same-ledger cancellation: one partial remainder refund 20, position collateral 20 unchanged, stock/wrong-owner/wrong-runtime denied, cold exact replay")
+	return func(checkpoint string) {
+		p.CheckpointRef = checkpoint
+		nativeHTTP(p, true)
+	}
+
 }

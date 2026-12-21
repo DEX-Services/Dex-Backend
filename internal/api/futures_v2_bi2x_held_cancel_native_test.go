@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,6 +53,9 @@ func TestNativeBI2XSharedHeldPrivateCancel(t *testing.T) {
 	g := StandardV2SettlementEndpointGrant{Contract: f.ID.Symbol, Writer: f.ID.WriterID, ClientURI: uri, ReleaseRef: f.ID.ReleaseRef, ReleaseEpoch: f.ID.ReleaseEpoch}
 	scope := repo.StandardV2WriteScope{ReleaseRef: g.ReleaseRef, Epoch: g.ReleaseEpoch, SymbolsCSV: g.Contract}
 	mux := http.NewServeMux()
+	loseReply := !f.ExpectReplay && os.Getenv("BITDX_BI2X_HELD_CANCEL_MATCHER_PROBE") != "" &&
+		os.Getenv("BITDX_BI2X_HELD_CANCEL_PROBE_LOSE_REPLY") == "1"
+	var dropped atomic.Bool
 	for _, mode := range []struct {
 		path, env, role string
 		execute         bool
@@ -82,6 +86,37 @@ func TestNativeBI2XSharedHeldPrivateCancel(t *testing.T) {
 		h, e := NewBI2XHeldOwnedCancelEndpoint(g, true, mode.execute, a.Apply)
 		if e != nil {
 			t.Fatal(e)
+		}
+		if mode.execute && loseReply {
+			real := h
+			h = http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+				staged := httptest.NewRecorder()
+				real.ServeHTTP(staged, q)
+				// A successful handler returns only after the native wallet's
+				// serializable COMMIT. Lose exactly this test reply.
+				if staged.Code == http.StatusOK && dropped.CompareAndSwap(false, true) {
+					stream, ok := w.(http.Hijacker)
+					if !ok {
+						t.Error("native lost-reply fixture requires HTTP/1")
+						w.WriteHeader(500)
+						return
+					}
+					c, _, e := stream.Hijack()
+					if e != nil {
+						t.Errorf("failed to simulate lost native wallet reply: %v", e)
+						return
+					}
+					_ = c.Close()
+					return
+				}
+				for k, vs := range staged.Header() {
+					for _, v := range vs {
+						w.Header().Add(k, v)
+					}
+				}
+				w.WriteHeader(staged.Code)
+				_, _ = w.Write(staged.Body.Bytes())
+			})
 		}
 		mux.Handle(mode.path, h)
 	}
@@ -135,11 +170,19 @@ func TestNativeBI2XSharedHeldPrivateCancel(t *testing.T) {
 	} else if read.Receipt.Kind != "" || read.ReleasedRaw != 0 || read.OpenHoldBeforeRaw != 20_000_000 || read.PositionHoldBeforeRaw != 20_000_000 {
 		t.Fatal("first resolution mutated or misstated the partially filled order", read)
 	}
-	// Native interop overlay may substitute the actual matcher caller here.
+	// The optional native matcher must use the actual separate private TLS
+	// listeners; when supplied it performs the first commit in the warm run.
+	expectedReplay := f.ExpectReplay
+	if runNativeBI2XCancelMatcher(t, ctx, root, f.ID, f.Input, s.URL, mat, f.ExpectReplay) {
+		expectedReplay = true
+	}
+	if loseReply && !dropped.Load() {
+		t.Fatal("warm matcher did not reach the actual lost reply after wallet commit")
+	}
 	applied := call(BI2XHeldOwnedCancelExecutePath, f.ID.Generation, "", f.Input, 200)
-	if !repo.ValidOwnedCancelResult(f.Input, applied) || applied.Receipt.Replayed != f.ExpectReplay ||
+	if !repo.ValidOwnedCancelResult(f.Input, applied) || applied.Receipt.Replayed != expectedReplay ||
 		applied.ReleasedRaw != 20_000_000 || applied.PositionHoldAfterRaw != 20_000_000 {
 		t.Fatal("held BI2X mTLS cancellation not exact", applied)
 	}
-	t.Logf("actual private BI2X cancel to shared ledger native role: 20 released, position 20 unchanged, replay=%t", f.ExpectReplay)
+	t.Logf("actual private BI2X cancel to shared ledger native role: 20 released, position 20 unchanged, replay=%t", expectedReplay)
 }

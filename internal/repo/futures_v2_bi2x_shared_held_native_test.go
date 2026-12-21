@@ -389,7 +389,7 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 	runPrivateRecovery("postopening", req, recovered.Snapshot)
 
 	if os.Getenv("BITDX_BI2X_HELD_CANCEL_NATIVE") == "1" {
-		runNativeBI2XHeldOwnedCancel(t, ctx, admin, id, next, pins.RuntimeDigest, buy, work)
+		probeColdCancel := runNativeBI2XHeldOwnedCancel(t, ctx, admin, id, next, pins.RuntimeDigest, buy, work)
 		writer.Reset()
 		const afterCancel = "fixture-bi2x-postcancel-checkpoint"
 		fixtureAnchor(id, afterCancel, 3)
@@ -401,6 +401,7 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 			t.Fatal("BI2X partial cancellation changed a settled position, old book or outbox", e)
 		}
 		runPrivateRecovery("postcancel", req, o.Snapshot)
+		probeColdCancel(afterCancel)
 	}
 	if os.Getenv("BITDX_BI2X_HELD_CLOSE_NATIVE") == "1" {
 		activeCheckpoint = req.CheckpointRef
