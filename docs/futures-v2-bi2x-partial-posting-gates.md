@@ -86,3 +86,35 @@ both exact scoped positions and authoritative same-contract custody, a shared
 commit invariant for v1/v2 receipts, and a distinct terminal receipt. Only
 after those amounts and authorities agree can the native recovery reader and
 Kafka observer verify that actual committed effect.
+
+### Guarded custody-permit transition (additive candidate)
+
+`futures_v2_ordinary_partial_cash_permits_v2.sql` adds the immutable V2
+authorization/posting/consumption records and the private exact permit
+contract. A permit binds the effect and side to exactly one database
+transaction, owner, currency, market, and before/after total and locked
+balances. A consumed permit leaves an immutable witness and cannot be
+re-issued for the same effect and side. At COMMIT the deferred V2 check
+requires three consumed balanced postings, both exact residual CAS seals,
+the current fenced independent authorization, and the real same-contract
+cash head. No V2 permit can be issued through an existing role. A
+separately journaled, irreversible V2 revocation updates a physical per-effect
+fence version: a future serializable writer must lock that exact current
+version, not just check for a revocation alongside an unchanged approval row.
+
+The new per-receipt deferred functions **do not replace** the old balance and
+pool triggers. Existing v1 operations use precisely the original function
+bodies. The held V2 receipt, authority, and CAS insert guards are still hard
+denies. The isolated package explicitly compares the existing V1 function
+definitions and tests legacy positive/cold replay alongside rejected V2
+posting/permit attempts. It does not exercise positive V2 physical posting
+or a successful V2 permit consumption.
+
+The first integrated posting migration must provide the physical active
+residual CAS rather than hand-populating its proposed seal table. It must
+also make legacy reads fail closed once an affected lot transitions, and
+route every relevant collateral tally through the correct authoritative lots
+without omitting them or double-counting their old state. Integrate terminal
+re-close receipts and their verified native reader before opening any of
+the current hard guards. Do not add a permissive branch to the existing
+balance trigger independently.

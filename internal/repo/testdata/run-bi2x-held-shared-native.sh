@@ -169,6 +169,17 @@ if [ "${BITDX_BI2X_RESIDUAL_LINEAGE_NATIVE:-0}" = 1 ]; then
  [ "${BITDX_BI2X_PARTIAL_POSTED_AUDIT_NATIVE:-0}" = 1 ] || exit 2
  psql -f internal/repo/sql/futures_v2_ordinary_residual_lineage_v2.sql
 fi
+if [ "${BITDX_BI2X_PARTIAL_CASH_PERMITS_NATIVE:-0}" = 1 ]; then
+ [ "${BITDX_BI2X_RESIDUAL_LINEAGE_NATIVE:-0}" = 1 ] || exit 2
+ guard_fp_sql="SELECT encode(sha256(convert_to(
+   pg_get_functiondef('bitdx_v2_authority.guard_ordinary_hold_custody_v1()'::regprocedure)||
+   pg_get_functiondef('bitdx_v2_authority.verify_ordinary_close_pool_commit_v1()'::regprocedure),'UTF8')),'hex')"
+ before_guard_fp="$(psql -Atc "$guard_fp_sql")"
+ [ "${#before_guard_fp}" -eq 64 ] || exit 2
+ psql -f internal/repo/sql/futures_v2_ordinary_partial_cash_permits_v2.sql
+ [ "$(psql -Atc "$guard_fp_sql")" = "$before_guard_fp" ] || exit 2
+ printf '%s\n' 'NATIVE_BI2X_4D_V1_CUSTODY_AND_POOL_GUARD_DEFINITIONS_IDENTICAL'
+fi
 if [ "${BITDX_BI2X_HELD_PUBLICATION_NATIVE:-0}" = 1 ]; then
  [ "${BITDX_BI2X_HELD_CLOSE_NATIVE:-0}" = 1 ] || exit 2
  psql -f internal/repo/sql/futures_v2_ordinary_publication_journal_v1.sql
@@ -255,4 +266,7 @@ if [ "${BITDX_BI2X_PARTIAL_POSTED_AUDIT_NATIVE:-0}" = 1 ]; then
 fi
 if [ "${BITDX_BI2X_RESIDUAL_LINEAGE_NATIVE:-0}" = 1 ]; then
  psql -f internal/repo/testdata/bi2x_residual_lineage_native.sql
+fi
+if [ "${BITDX_BI2X_PARTIAL_CASH_PERMITS_NATIVE:-0}" = 1 ]; then
+ psql -f internal/repo/testdata/bi2x_partial_cash_permits_native.sql
 fi
