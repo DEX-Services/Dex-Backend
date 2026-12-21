@@ -16,13 +16,13 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 "$pg/initdb" -D "$w/data" -U bitdx_fixture_owner --auth-local=trust --auth-host=scram-sha-256 --no-locale -E UTF8 >/dev/null
 for ca in ca wrong-ca; do
- openssl genpkey -algorithm ED25519 -out "$w/$ca.key" >/dev/null 2>&1
- openssl req -new -x509 -key "$w/$ca.key" -out "$w/$ca.pem" -days 1 -subj "/CN=fixture-$ca" -addext 'basicConstraints=critical,CA:TRUE' >/dev/null 2>&1
+ openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$w/$ca.key" >/dev/null 2>&1
+ openssl req -new -x509 -sha256 -key "$w/$ca.key" -out "$w/$ca.pem" -days 1 -subj "/CN=fixture-$ca" -addext 'basicConstraints=critical,CA:TRUE' >/dev/null 2>&1
 done
-openssl genpkey -algorithm ED25519 -out "$w/server.key" >/dev/null 2>&1
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$w/server.key" >/dev/null 2>&1
 openssl req -new -key "$w/server.key" -out "$w/server.csr" -subj '/CN=wallet-catalog.fixture.local' >/dev/null 2>&1
 printf '%s\n' 'subjectAltName=DNS:wallet-catalog.fixture.local' 'extendedKeyUsage=serverAuth' > "$w/server.ext"
-openssl x509 -req -in "$w/server.csr" -CA "$w/ca.pem" -CAkey "$w/ca.key" -CAcreateserial -extfile "$w/server.ext" -days 1 -out "$w/server.pem" >/dev/null 2>&1
+openssl x509 -req -sha256 -in "$w/server.csr" -CA "$w/ca.pem" -CAkey "$w/ca.key" -CAcreateserial -extfile "$w/server.ext" -days 1 -out "$w/server.pem" >/dev/null 2>&1
 chmod 600 "$w/server.key"
 cat >> "$w/data/postgresql.conf" <<EOF
 listen_addresses='127.0.0.1'
@@ -79,7 +79,7 @@ legacy(){
 probe(){
  local host="$1" ca="$2" role="$3" secret="$4"; shift 4
  PGPASSWORD="$secret" PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=2500 -c lock_timeout=500' \
- "$pg/psql" -XqAt -v ON_ERROR_STOP=1 "host=$host hostaddr=127.0.0.1 port=$port user=$role dbname=$db sslmode=verify-full sslrootcert=$ca connect_timeout=3" "$@"
+ "$pg/psql" -XqAt -v ON_ERROR_STOP=1 "host=$host hostaddr=127.0.0.1 port=$port user=$role dbname=$db sslmode=verify-full sslrootcert=$ca channel_binding=require connect_timeout=3" "$@"
 }
 meta(){ probe wallet-catalog.fixture.local "$w/ca.pem" bitdx_futures_v2_catalog_reader "$meta_pw" "$@"; }
 legacy_ok(){ [ "$(legacy -c 'SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid=pg_backend_pid()')" = 'f' ]; }
