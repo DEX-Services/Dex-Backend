@@ -42,10 +42,15 @@ func NewStandardV2PublicationEndpoint(grants []StandardV2PublicationGrant, dispa
 		}
 		byContract[g.Contract] = g
 	}
+	return newScopedV2PublicationEndpoint(StandardFuturesV2PublicationPath, byContract, dispatch, nil), nil
+}
+
+func newScopedV2PublicationEndpoint(path string, byContract map[string]StandardV2PublicationGrant, dispatch StandardV2PublicationDispatch,
+	pin func(*http.Request) bool) http.Handler {
 	return http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		out.Header().Set("Cache-Control", "private, no-store")
 		out.Header().Set("X-Content-Type-Options", "nosniff")
-		if req.URL.EscapedPath() != StandardFuturesV2PublicationPath || req.URL.RawQuery != "" || req.URL.ForceQuery {
+		if req.URL.EscapedPath() != path || req.URL.RawQuery != "" || req.URL.ForceQuery {
 			http.NotFound(out, req)
 			return
 		}
@@ -55,7 +60,7 @@ func NewStandardV2PublicationEndpoint(grants []StandardV2PublicationGrant, dispa
 			return
 		}
 		uri, ok := verifiedSettlementClientURI(req)
-		if !ok || len(req.Header.Values("Authorization")) != 0 || len(req.Header.Values("Cookie")) != 0 ||
+		if !ok || (pin != nil && !pin(req)) || len(req.Header.Values("Authorization")) != 0 || len(req.Header.Values("Cookie")) != 0 ||
 			len(req.Header.Values("Origin")) != 0 || len(req.Header.Values("X-BitDx-Writer")) != 0 ||
 			len(req.Header.Values("X-BitDx-Writer-Epoch")) != 0 || len(req.Header.Values("X-BitDx-Lease-Token")) != 0 ||
 			len(req.Header.Values("X-BitDx-Gateway-Ticket")) != 0 {
@@ -112,5 +117,5 @@ func NewStandardV2PublicationEndpoint(grants []StandardV2PublicationGrant, dispa
 		default:
 			writeJSON(out, http.StatusOK, got)
 		}
-	}), nil
+	})
 }

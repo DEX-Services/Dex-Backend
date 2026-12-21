@@ -37,6 +37,11 @@ port = $port
 ssl = on
 ssl_cert_file = '$work/server.crt'
 ssl_key_file = '$work/server.key'
+max_connections = 40
+shared_buffers = 32MB
+work_mem = 1MB
+maintenance_work_mem = 16MB
+jit = off
 EOF2
 "$pg/pg_ctl" -D "$work/data" -l "$work/postgres.log" -w start >/dev/null
 dbname=bitdx_bi2x_shared_fixture
@@ -144,6 +149,26 @@ SQL
  export DEX_BI2X_CLOSE_EXECUTE_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_close_executor password=$closeexecute sslmode=verify-full sslrootcert=$work/server.crt"
  export DEX_BI2X_CLOSE_CONFIRM_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_close_confirmer password=$closeconfirm sslmode=verify-full sslrootcert=$work/server.crt"
 fi
+if [ "${BITDX_BI2X_HELD_PUBLICATION_NATIVE:-0}" = 1 ]; then
+ [ "${BITDX_BI2X_HELD_CLOSE_NATIVE:-0}" = 1 ] || exit 2
+ psql -f internal/repo/sql/futures_v2_ordinary_publication_journal_v1.sql
+ psql -f internal/repo/sql/futures_v2_ordinary_publication_transport_v1.sql
+ psql -f internal/repo/sql/futures_v2_ordinary_close_publication_v1.sql
+ psql -f internal/repo/sql/futures_v2_ordinary_bi2x_held_publication_v1.sql
+ pp=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+ pi=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+ psql -v pp="$pp" -v pi="$pi" <<'SQL'
+CREATE ROLE bitdx_futures_v2_bi2x_held_publisher LOGIN PASSWORD :'pp';
+CREATE ROLE bitdx_futures_v2_bi2x_held_importer LOGIN PASSWORD :'pi';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_bi2x_held_publisher,bitdx_futures_v2_bi2x_held_importer;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.dispatch_ordinary_bi2x_held_publication_v1(text,bigint,text,text,bigint,bytea,text,bigint,text,bytea,text,bytea)
+ TO bitdx_futures_v2_bi2x_held_publisher;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.import_ordinary_bi2x_held_publication_v1(text,bigint,text,bytea,bytea,bytea)
+ TO bitdx_futures_v2_bi2x_held_importer;
+SQL
+ export DEX_BI2X_HELD_PUBLISHER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_held_publisher password=$pp sslmode=verify-full sslrootcert=$work/server.crt"
+ export DEX_BI2X_HELD_IMPORTER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_held_importer password=$pi sslmode=verify-full sslrootcert=$work/server.crt"
+fi
 export BITDX_BI2X_SHARED_NATIVE=1
 export DEX_BI2X_SHARED_OWNER_DSN="host=$work port=$port dbname=$dbname user=bitdx_fixture_owner sslmode=disable"
 export DEX_BI2X_SHARED_WRITER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_held_writer password=$writerpass sslmode=verify-full sslrootcert=$work/server.crt"
@@ -151,6 +176,17 @@ export DEX_BI2X_SHARED_READER_DSN="host=127.0.0.1 port=$port dbname=$dbname user
 export DEX_BI2X_SHARED_STOCK_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_recovery_caller password=$stockpass sslmode=verify-full sslrootcert=$work/server.crt"
 export DEX_BI2X_SHARED_TEST_DIR="$work"
 export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off
-go test -race -c -o "$work/bi2x-shared-https-probe" ./internal/api
-chmod 700 "$work/bi2x-shared-https-probe"
-go test -race -count=1 ./internal/repo -run '^TestNativeBI2XHeldSharedCanonicalLedger$' -v
+if [ -n "${BITDX_BI2X_NATIVE_PREBUILT_DIR:-}" ]; then
+ case "$BITDX_BI2X_NATIVE_PREBUILT_DIR" in /tmp/bitdx-*) ;; *) exit 2 ;; esac
+ for x in api.test repo.test; do
+   [ -f "$BITDX_BI2X_NATIVE_PREBUILT_DIR/$x" ] && [ ! -L "$BITDX_BI2X_NATIVE_PREBUILT_DIR/$x" ] &&
+   [ -x "$BITDX_BI2X_NATIVE_PREBUILT_DIR/$x" ] || exit 2
+ done
+ cp "$BITDX_BI2X_NATIVE_PREBUILT_DIR/api.test" "$work/bi2x-shared-https-probe"
+ chmod 700 "$work/bi2x-shared-https-probe"
+ (cd internal/repo; "$BITDX_BI2X_NATIVE_PREBUILT_DIR/repo.test" -test.run '^TestNativeBI2XHeldSharedCanonicalLedger$' -test.v -test.timeout 90s)
+else
+ go test -race -c -o "$work/bi2x-shared-https-probe" ./internal/api
+ chmod 700 "$work/bi2x-shared-https-probe"
+ go test -race -count=1 ./internal/repo -run '^TestNativeBI2XHeldSharedCanonicalLedger$' -v
+fi

@@ -85,7 +85,7 @@ func (s *StandardV2PublicationAuthority) Close() { s.client.pool.Close() }
 func (s *StandardV2PublicationAuthority) Check(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	tx, e := beginStandardV2PrivateRole(ctx, s.client.pool, StandardV2PublicationRole, standardV2PublicationProc, pgx.ReadOnly)
+	tx, e := beginStandardV2PrivateRole(ctx, s.client.pool, s.client.role, s.client.proc, pgx.ReadOnly)
 	if e != nil {
 		return e
 	}
@@ -128,14 +128,18 @@ func (s *StandardV2PublicationAuthority) Dispatch(ctx context.Context, id Standa
 	}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	tx, e := beginStandardV2PrivateRole(ctx, s.client.pool, StandardV2PublicationRole, standardV2PublicationProc, pgx.ReadWrite)
+	tx, e := beginStandardV2PrivateRole(ctx, s.client.pool, s.client.role, s.client.proc, pgx.ReadWrite)
 	if e != nil {
 		return out, e
 	}
 	defer tx.Rollback(ctx)
 	token := sha256.Sum256([]byte(id.GrantToken))
 	var raw []byte
-	e = tx.QueryRow(ctx, `SELECT bitdx_v2_authority.dispatch_ordinary_publication_v1($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+	query := `SELECT bitdx_v2_authority.dispatch_ordinary_publication_v1($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`
+	if s.client.role == BI2XHeldPublicationRole && s.client.proc == bi2xHeldPublicationProc {
+		query = `SELECT bitdx_v2_authority.dispatch_ordinary_bi2x_held_publication_v1($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`
+	}
+	e = tx.QueryRow(ctx, query,
 		id.ReleaseRef, id.ReleaseEpoch, id.Symbol, id.Destination, id.GrantEpoch, token[:],
 		in.Operation, dispatchNo, effect, eventHash, ref, attestHash).Scan(&raw)
 	if e != nil {
