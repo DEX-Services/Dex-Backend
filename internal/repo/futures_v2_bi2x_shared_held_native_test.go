@@ -532,6 +532,130 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 				t.Fatalf("denied atomic scope changed custody: %s -> %s", financeBefore, got)
 			}
 
+			if os.Getenv("BITDX_BI2X_ATOMIC_TLS_NATIVE") == "1" {
+				r := stage("atomic-tls-exact", "LONG", 11000000000, 0, false, false)
+				o, v := times(r)
+				p := stagePermit(r, o, v, true)
+				scout, e := i.Inspect(ctx, id, r)
+				if e != nil || scout.State != "ready" {
+					t.Fatal("actual native immutable evidence unavailable to held TLS", e)
+				}
+				tb := hex.EncodeToString(p.ticket[:])
+				packet, e := json.Marshal(struct {
+					Request             BI2XHeldOpeningInspectionRequest `json:"request"`
+					Authority           BI2XHeldAtomicRestingAuthority   `json:"authority"`
+					AuthoritySignature  []byte                           `json:"authoritySignature"`
+					GatewayTicketDigest string                           `json:"gatewayTicketDigest"`
+					ReserveCommand      []byte                           `json:"reserveCommand"`
+				}{r, p.a, p.sig, tb, p.cmd})
+				if e != nil {
+					t.Fatal(e)
+				}
+				runTLS := func(phase, ref string, reply StandardV2RecoveryReply) []byte {
+					t.Helper()
+					var marker = struct {
+						Marker, Phase                                                             string
+						Pins                                                                      BI2XHeldAtomicRestingPins
+						Identity                                                                  StandardV2WriteIdentity
+						Body                                                                      []byte
+						RecoveredCheckpoint                                                       string
+						RecoveredSequence                                                         int64
+						RecoveredSigner, RecoveredSnapshot, RecoveredManifest, RecoveredSignature []byte
+						LoseWarmReply                                                             bool
+					}{"isolated-native-BI2X-atomic-placed-or-replayed", phase, pin, id, packet, ref, reply.Sequence,
+						pub, reply.Snapshot, reply.Manifest, reply.Signature, phase == "warm"}
+					body, e := json.Marshal(marker)
+					if e != nil {
+						t.Fatal(e)
+					}
+					fx := filepath.Join(work, "atomic-place-wallet-input.json")
+					output := filepath.Join(work, "atomic-place-wallet-output.json")
+					f, e := os.OpenFile(fx, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+					if e != nil {
+						t.Fatal(e)
+					}
+					if _, e = f.Write(body); e != nil {
+						f.Close()
+						t.Fatal(e)
+					}
+					if e = f.Close(); e != nil {
+						t.Fatal(e)
+					}
+					defer os.Remove(fx)
+					defer os.Remove(output)
+					probe := exec.CommandContext(ctx, filepath.Join(work, "bi2x-shared-https-probe"),
+						"-test.run", "^TestBI2XHeldOpeningNativeAtomicTLS$", "-test.v", "-test.timeout", "12s")
+					probe.Env = append(os.Environ(), "DEX_BI2X_ATOMIC_PLACE_HTTP_FIXTURE="+work)
+					log, e := probe.CombinedOutput()
+					if e != nil || !bytes.Contains(log, []byte("--- PASS: TestBI2XHeldOpeningNativeAtomicTLS")) {
+						t.Fatalf("native atomic %s: %v %s", phase, e, log)
+					}
+					t.Logf("%s", log)
+					if phase == "recovered" {
+						return nil
+					}
+					stat, e := os.Lstat(output)
+					if e != nil || !stat.Mode().IsRegular() || stat.Mode().Perm() != 0600 || stat.Size() > 12288 {
+						t.Fatal("could not prove exact returned native TLS outcome", e)
+					}
+					out, e := os.ReadFile(output)
+					if e != nil {
+						t.Fatal(e)
+					}
+					return out
+				}
+				warm := runTLS("warm", "", StandardV2RecoveryReply{})
+				pg := os.Getenv("BITDX_LAB_PG_BIN")
+				if pg == "" {
+					t.Fatal("explicit isolated PG location required for TLS cold verification")
+				}
+				restart := exec.CommandContext(ctx, filepath.Join(pg, "pg_ctl"), "-D", filepath.Join(work, "data"), "-l", filepath.Join(work, "postgres.log"), "-m", "fast", "-w", "restart")
+				if b, e := restart.CombinedOutput(); e != nil {
+					t.Fatalf("disposable PG restart failed: %v %s", e, b)
+				}
+				admin.Reset()
+				// The real matcher phase already waits through expiry.
+				// Also enforce it for the native fallback fixture client.
+				if d := time.Until(time.UnixMilli(p.a.ExpiresMillis)) + 25*time.Millisecond; d > 0 {
+					timer := time.NewTimer(d)
+					select {
+					case <-timer.C:
+					case <-ctx.Done():
+						timer.Stop()
+						t.Fatal("expiry not reached within scoped fixture")
+					}
+				}
+				cold := runTLS("cold", "", StandardV2RecoveryReply{})
+				if !bytes.Equal(warm, cold) {
+					t.Fatal("TLS original sealed outcome changed after actual cold PG restart")
+				}
+				const afterTLS = "fixture-bi2x-post-atomic-tls-checkpoint"
+				newState := fixtureAnchor(id, afterTLS, 3)
+				fresh := reader(pins)
+				rec, e := fresh.Read(ctx, id, StandardV2RecoveryRequest{Symbol: id.Symbol, CheckpointRef: afterTLS, MinimumSequence: 3})
+				if e != nil || string(rec.Snapshot) != newState {
+					t.Fatal("signed native checkpoint after TLS placement did not reconcile", e)
+				}
+				var snapshot canonicalRecoveryView
+				if !decodeCanonicalRecovery(rec.Snapshot, &snapshot) || len(snapshot.Orders) != 2 || len(snapshot.Positions) != 2 || len(snapshot.Outbox) != 1 {
+					t.Fatal("post-placement scoped recovery inventory is not exact")
+				}
+				var tuple int
+				for _, o := range snapshot.Orders {
+					if o.ID == r.OrderID && o.Account == r.Account && o.ClientID == r.ClientID && o.CreatedNS > 0 && o.Version == 1 &&
+						o.FilledRaw == 0 && o.QtyRaw == r.QtyRaw && o.PriceRaw == r.PriceRaw && o.HeldRaw == 22000000 {
+						tuple++
+					}
+				}
+				var seals, holds, audits int64
+				e = admin.QueryRow(ctx, "SELECT (SELECT count(*) FROM bitdx_v2_authority.ordinary_owned_place_outcomes_v1 WHERE order_id=$1 AND outcome='RESTING'), (SELECT count(*) FROM bitdx_v2_authority.ordinary_hold_receipts_v1 WHERE order_id=$1), (SELECT count(*) FROM bitdx_v2_authority.ordinary_bi2x_atomic_resting_audit_v1 WHERE order_id=$1)", r.OrderID).Scan(&seals, &holds, &audits)
+				if tuple != 1 || e != nil || seals != 1 || holds != 1 || audits != 1 || prior() != before {
+					t.Fatal("wrong native FIFO, receipt count, or stock lane changed", e)
+				}
+				runTLS("recovered", afterTLS, rec)
+				t.Log("ATOMIC_BI2X_NATIVE_TLS_FULL_PASS: one lost ACK, one exact original receipt after expiry and PG restart, actual native FIFO present only in new signed recovery")
+				return
+			}
 			// Each of these opposite orders is non-crossing against the original
 			// signed checkpoint. Once one wins, the second must see stale head or
 			// fail the native serialization/cross gate. Never two reservations.

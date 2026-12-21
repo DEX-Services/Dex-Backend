@@ -32,3 +32,24 @@ above 50, Collateral Cross, a non-BI2X contract or alternate book/wallet.
   order state. Inspection/confirmation endpoints remain read-only/closed.
 - No independent approver/pin provisioning, actual release-bound BI2X custody,
   public activation, publish/rollback or full all-ten cutover is inferred.
+
+## Dedicated private transport
+
+`POST /internal/v2/futures/bi2x/held/opening/place` is only a constructible,
+unmounted handler. Its direct TLS 1.3 caller must have a verified URI/leaf
+SPKI distinct from the inspection and recovery principals and send the
+exact current writer fence. This is not the old inspection or confirmation
+URI; neither route can be replayed as a place operation. The request is
+canonical JSON with one exact candidate, an independently signed mutation
+authority, original ticket digest and the canonical exact reserve command.
+Successful reply is the original immutable result, not a book arrival time.
+Verified newer signed native recovery is required before adding the order to
+a matcher mirror. A network failure must reconcile the original request; it
+cannot authorize V1, another gateway or another client/order ID.
+
+Isolated probe fixtures cover same-CA wrong caller/leaf, forged authority,
+wrong generation, an actual lost response after commit, pre-expiry admission
+versus exact terminal replay after expiry and a cold native PostgreSQL restart.
+A separate lab matcher probe can validate a newer independently signed native
+recovery checkpoint. No private listener is automatically registered, and
+that fixture does not provision a live authority, custody or release.
