@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -96,7 +97,8 @@ func (s *StandardV2PublicationAuthority) Check(ctx context.Context) error {
 }
 
 func publicationEffect(v string) bool {
-	return len(v) == len("book-")+64 && v[:5] == "book-" && recoveryHex(v[5:])
+	return (strings.HasPrefix(v, "book-") && recoveryHex(strings.TrimPrefix(v, "book-"))) ||
+		(strings.HasPrefix(v, "close-") && recoveryHex(strings.TrimPrefix(v, "close-")))
 }
 
 func (s *StandardV2PublicationAuthority) Dispatch(ctx context.Context, id StandardV2PublicationIdentity, in StandardV2PublicationRequest) (StandardV2PublicationReply, error) {
@@ -176,10 +178,22 @@ func verifyPublicationResult(id StandardV2PublicationIdentity, in StandardV2Publ
 	hash := sha256.Sum256(wire)
 	var v standardV2PublicationEvent
 	if e != nil || hex.EncodeToString(wire) != out.EventHex || hex.EncodeToString(hash[:]) != out.EventDigest ||
-		!decodeCanonicalRecovery(wire, &v) || v.Version != 1 || v.Kind != "owned-opening-receipt" || v.ReleaseRef != id.ReleaseRef ||
+		!decodeCanonicalRecovery(wire, &v) || v.Version != 1 || v.ReleaseRef != id.ReleaseRef ||
 		v.ReleaseEpoch != id.ReleaseEpoch || v.Symbol != id.Symbol || v.Destination != id.Destination || v.EffectID != out.EffectID ||
 		!recoveryID.MatchString(v.EvidenceID) || !recoveryID.MatchString(v.TradeID) || !recoveryHex(v.CandidateDigest) ||
 		!recoveryHex(v.WalletCommandDigest) || !recoveryID.MatchString(v.WalletWriter) || v.WalletWriterEpoch < 1 {
+		return false
+	}
+	switch v.Kind {
+	case "owned-opening-receipt":
+		if !strings.HasPrefix(v.EffectID, "book-") {
+			return false
+		}
+	case "owned-closing-receipt":
+		if !strings.HasPrefix(v.EffectID, "close-") || v.EvidenceID != "approved-close-"+v.CandidateDigest || !canonicalCloseTime(v.ExecutedAt) {
+			return false
+		}
+	default:
 		return false
 	}
 	_, e = time.Parse(time.RFC3339Nano, v.ExecutedAt)

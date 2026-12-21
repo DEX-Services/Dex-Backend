@@ -329,3 +329,26 @@ The deferred close fence also checks the shorter exact proof deadline, not
 only the broader consent validity. A disposable test kept a valid canonical
 cash execution open past the signed proof deadline. Actual PostgreSQL
 COMMIT refused, both positions remained and no close receipt survived.
+
+### Approved full-lot close publication lineage (optional)
+
+Install `internal/repo/sql/futures_v2_ordinary_close_publication_v1.sql`
+only after canonical approved paired-close, owned authority, and the original
+publication journal/transport schema. It does not mount a listener, configure a
+topic, grant a role, import recipient evidence, or modify wallet balances. The
+migration adds a validated typed lineage foreign key before removing the
+opening-only foreign key. Existing staged opening event bytes, cursors and
+acknowledgements are not rewritten. If an opening ledger event does not match
+its exact scoped receipt and command digest, migration validation fails.
+
+The wallet owner may stage an independently approved canonical closing receipt
+only if its release, contract, effect, command digest, recorded writer,
+candidate, preparation, immutable close audit and exact wallet receipt agree.
+An unfunded, uncommitted, or altered effect cannot be staged. The private
+publisher receives the original canonical UTC execution timestamp, event
+digest and `owned-closing-receipt` lineage, but cannot acknowledge the event
+without a separately recorded recipient attestation. Reconciliation by exact
+effect returns the same dispatch, and recorded acknowledgements replay without
+moving the cursor again. Staging is not delivery. This SQL does not install an
+independent verifier or production Kafka access, and the isolated recipient
+fixture does not count as production evidence.

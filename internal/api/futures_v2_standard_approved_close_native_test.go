@@ -327,5 +327,9 @@ func runNativeApprovedPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 		t.Fatal("cold confirmation changed", cold, sealed)
 	}
 	check()
+	if os.Getenv("BITDX_NATIVE_APPROVED_CLOSE_JOURNAL") == "1" {
+		runNativeApprovedCloseJournal(t, ctx, admin, root, staged.EffectID, unfundPrep.EffectID, applied.CommandDigest, sealed)
+		check()
+	}
 	t.Log("signed independent paired consent native PASS: +30/-10, exact 20 BTC prefund draw, unfunded 40 leaves both lots and ETH untouched, cold exact replay retains original nanosecond receipt")
 }
