@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,6 +25,8 @@ import (
 
 	wallet "github.com/dex/dex-backend/internal/futuresv2wire"
 	"github.com/dex/dex-backend/internal/repo"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -43,11 +46,16 @@ const nativeCloseDomain = "BITDX_FUTURES_V2_PAIRED_CLOSE_APPROVAL_V1\n"
 
 func stageNativeApprovedPair(t *testing.T, ctx context.Context, admin *pgxpool.Pool, p nativePairedPair, n int, key ed25519.PrivateKey) (nativeApprovedPair, []byte, []byte) {
 	t.Helper()
+	return stageNativeApprovedPairTTL(t, ctx, admin, p, n, key, 90*time.Second)
+}
+
+func stageNativeApprovedPairTTL(t *testing.T, ctx context.Context, admin *pgxpool.Pool, p nativePairedPair, n int, key ed25519.PrivateKey, ttl time.Duration) (nativeApprovedPair, []byte, []byte) {
+	t.Helper()
 	now := time.Now()
 	a := nativeApprovedPair{Version: 1, Pair: p, ReleaseEpoch: 31, ApprovalRef: fmt.Sprintf("fixture-pair-approval-%d", n),
 		FeePolicyRef: "fixture-zero-fee", LongConsentRef: fmt.Sprintf("fixture-long-consent-%d", n), ShortConsentRef: fmt.Sprintf("fixture-short-consent-%d", n),
 		OrderType: "LIMIT", MarginMode: "ISOLATED", TIF: "GTC", Voluntary: true, FullLot: true, ReduceOnly: true,
-		NotBefore: now.Add(-time.Second).Unix(), Expires: now.Add(90 * time.Second).Unix()}
+		NotBefore: now.Add(-time.Second).Unix(), Expires: now.Add(ttl).Unix()}
 	wire, _ := json.Marshal(a)
 	sig := ed25519.Sign(key, append([]byte(nativeCloseDomain), wire...))
 	ah, sh := sha256.Sum256(wire), sha256.Sum256(sig)
@@ -59,12 +67,12 @@ func stageNativeApprovedPair(t *testing.T, ctx context.Context, admin *pgxpool.P
 	} {
 		if _, e := admin.Exec(ctx, "INSERT INTO bitdx_v2_authority.ordinary_voluntary_close_consents_v1 VALUES($1,$2,$3,$4,31,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,to_timestamp($15::bigint),to_timestamp($16::bigint),NULL)",
 			c.ref, a.ApprovalRef, c.peer, p.Scope.Release, p.Scope.Symbol, c.leg.Account, c.leg.LotID, c.leg.Version, c.leg.OrderID, c.side, p.QtyRaw, c.leg.LimitRaw,
-			a.FeePolicyRef, "independently-verified-disposable-"+c.ref, a.NotBefore, a.Expires); e != nil {
+			a.FeePolicyRef, "independently-verified-disposable-"+c.ref, a.NotBefore, now.Add(90*time.Second).Unix()); e != nil {
 			t.Fatal("stage synthetic independent consent", e)
 		}
 	}
 	if _, e := admin.Exec(ctx, "INSERT INTO bitdx_v2_authority.ordinary_approved_close_pairs_v1 VALUES($1,$2,31,$3,$4,$5,$6,$7,$8,$9,to_timestamp($10::bigint),true)",
-		a.ApprovalRef, p.Scope.Release, p.Scope.Symbol, p.Scope.Checkpoint, a.FeePolicyRef, a.LongConsentRef, a.ShortConsentRef, ah[:], sh[:], a.Expires); e != nil {
+		a.ApprovalRef, p.Scope.Release, p.Scope.Symbol, p.Scope.Checkpoint, a.FeePolicyRef, a.LongConsentRef, a.ShortConsentRef, ah[:], sh[:], now.Add(90*time.Second).Unix()); e != nil {
 		t.Fatal("stage synthetic independently approved exact pair", e)
 	}
 	return a, wire, sig
@@ -237,6 +245,50 @@ func runNativeApprovedPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 	if sealed.State != "committed" || sealed.TradeID != c.TradeID || sealed.ExecutedAt != c.ExecutedAt || sealed.CandidateDigest != pre.CandidateDigest || sealed.WriterGeneration != 7 {
 		t.Fatal("committed paired-close immutable timestamp or effect drifted", sealed)
 	}
+	// The wider independent consent remains active. Hold the actual
+	// canonical cash transaction open until the shorter signed proof expires.
+	p2, e := (nativePairedFixture{admin: admin, s: scope}).pair(ctx, 2)
+	if e != nil {
+		t.Fatal(e)
+	}
+	early, earlyWire, earlySig := stageNativeApprovedPairTTL(t, ctx, admin, p2, 2, priv, 4*time.Second)
+	openAt := time.Now().Add(-time.Millisecond).UTC().Format(time.RFC3339Nano)
+	earlyRaw, _ := json.Marshal(nativePairedCandidate{Pair: p2, TradeID: "approved-close-early-expiry", ExecutedAt: openAt, PriceRaw: p2.Long.LimitRaw, QuantityRaw: p2.QtyRaw})
+	earlyDigest := sha256.Sum256(earlyRaw)
+	var earlyProof repo.StandardV2ClosePrepareReply
+	use(server, client, StandardV2OwnedClosePreparePath, repo.StandardV2ClosePrepareRequest{Candidate: earlyRaw, CandidateDigest: hex.EncodeToString(earlyDigest[:]), Approval: earlyWire, ApprovalSignature: earlySig}, nativeBookLease, 200, &earlyProof)
+	waitTx, e := admin.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer waitTx.Rollback(ctx)
+	if _, e = waitTx.Exec(ctx, "SET LOCAL ROLE bitdx_futures_v2_close_executor"); e != nil {
+		t.Fatal(e)
+	}
+	leaseHash := sha256.Sum256([]byte(nativeBookLease))
+	earlyCmd, _ := json.Marshal(wallet.Command{Version: wallet.Version, Kind: "execute", EffectID: earlyProof.EffectID, Symbol: scope.Symbol, EvidenceID: earlyProof.EvidenceID})
+	var beforeCommit []byte
+	e = waitTx.QueryRow(ctx, "SELECT bitdx_v2_authority.execute_ordinary_approved_close_v1($1,31,$2,7,$3,$4,$5,$6)",
+		scope.Release, scope.Symbol, scope.Writer, leaseHash[:], earlyProof.EffectID, earlyCmd).Scan(&beforeCommit)
+	if e != nil {
+		t.Fatal("canonical close did not reach commit fence", e)
+	}
+	var inFlight repo.StandardV2CloseExecuteReply
+	if json.Unmarshal(beforeCommit, &inFlight) != nil || inFlight.Receipt.Status != "applied" {
+		t.Fatal("expected in-transaction close before deadline")
+	}
+	wait := time.Until(time.Unix(early.Expires, 0)) + 200*time.Millisecond
+	if wait > 0 {
+		if _, e = waitTx.Exec(ctx, "SELECT pg_sleep($1)", wait.Seconds()); e != nil {
+			t.Fatal(e)
+		}
+	}
+	e = waitTx.Commit(ctx)
+	var pe *pgconn.PgError
+	if !errors.As(e, &pe) || pe.Code != "P8701" || pe.Message != "paired-close proof expired or was not current at commit" {
+		t.Fatal("expired signed pair crossed actual commit", e)
+	}
+	t.Log("short signed proof expires at actual COMMIT: rollback even while independent consent remains current")
 	_, unfunded, poor, _ := testPair(4)
 	var unfundPrep repo.StandardV2ClosePrepareReply
 	use(server, client, StandardV2OwnedClosePreparePath, unfunded, nativeBookLease, 200, &unfundPrep)
@@ -246,6 +298,13 @@ func runNativeApprovedPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 	check := func() {
 		t.Helper()
 		e = admin.QueryRow(ctx, "SELECT (SELECT count(*) FROM bitdx_v2_authority.ordinary_approved_close_audit_v1),long_pnl_raw,short_pnl_raw,principal_after,(SELECT principal_raw FROM bitdx_v2_authority.ordinary_close_pools_v1 WHERE symbol='ETH-BI2XUSD'),(SELECT count(*) FROM bitdx_v2_authority.ordinary_position_holds_v1 WHERE user_id IN ('pc-4-long','pc-4-short')) FROM bitdx_v2_authority.ordinary_paired_close_receipts_v1 WHERE effect_id=$1", staged.EffectID).Scan(&n, &long, &short, &principal, &eth, &poorLots)
+		var expiredArtifacts, expiredLots int
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = admin.QueryRow(ctx, "SELECT (SELECT count(*) FROM bitdx_v2_authority.ordinary_paired_close_receipts_v1 WHERE effect_id=$1),(SELECT count(*) FROM bitdx_v2_authority.ordinary_position_holds_v1 WHERE user_id IN ('pc-2-long','pc-2-short'))", earlyProof.EffectID).Scan(&expiredArtifacts, &expiredLots); e != nil || expiredArtifacts != 0 || expiredLots != 2 {
+			t.Fatal("expired pair leaked a real wallet effect", expiredArtifacts, expiredLots, e)
+		}
 		if e != nil || n != 1 || long != 30_000_000 || short != -10_000_000 || principal != 20_000_000 || eth != 100_000_000 || poorLots != 2 {
 			t.Fatal("close cash audit or contract backing drifted", n, long, short, principal, eth, poorLots, e)
 		}

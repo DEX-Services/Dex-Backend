@@ -324,3 +324,8 @@ pending cannot read as absent, +30/-10 P&L drawing exactly 20 of BTC 40,
 unfunded 40 rejected with only BTC 20 available and ETH 100 untouched, and
 exact original receipt after a real PostgreSQL restart. This does not supply
 real consent production, cash, publication approval or rollout.
+
+The deferred close fence also checks the shorter exact proof deadline, not
+only the broader consent validity. A disposable test kept a valid canonical
+cash execution open past the signed proof deadline. Actual PostgreSQL
+COMMIT refused, both positions remained and no close receipt survived.

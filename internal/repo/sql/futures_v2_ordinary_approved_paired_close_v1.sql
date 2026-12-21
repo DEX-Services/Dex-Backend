@@ -101,10 +101,15 @@ RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,bit
 DECLARE a bitdx_v2_authority.ordinary_approved_close_pairs_v1%ROWTYPE;
 BEGIN
  PERFORM bitdx_v2_authority.require_ordinary_hold_lease_v1(NEW.release_ref,NEW.release_epoch,NEW.symbol,NEW.generation,NEW.writer_id,NEW.token_digest);
- SELECT p.* INTO STRICT a FROM bitdx_v2_authority.ordinary_approved_close_pairs_v1 p
+ SELECT p.* INTO a FROM bitdx_v2_authority.ordinary_approved_close_pairs_v1 p
  JOIN bitdx_v2_authority.ordinary_approved_close_preparations_v1 q USING(approval_ref,release_ref,release_epoch,symbol)
+ JOIN bitdx_v2_authority.ordinary_paired_close_proofs_v1 v ON v.effect_id=q.effect_id
+   AND v.release_ref=q.release_ref AND v.release_epoch=q.release_epoch AND v.symbol=q.symbol
+   AND v.writer_id=q.writer_id AND v.generation=q.generation
  WHERE q.effect_id=NEW.effect_id AND q.approval_digest=p.approval_digest AND q.signature_digest=p.signature_digest
- AND q.writer_id=NEW.writer_id AND q.generation=NEW.generation AND q.token_digest=NEW.token_digest;
+ AND q.writer_id=NEW.writer_id AND q.generation=NEW.generation AND q.token_digest=NEW.token_digest
+ AND v.expires_at>clock_timestamp();
+ IF NOT FOUND THEN RAISE EXCEPTION 'paired-close proof expired or was not current at commit' USING ERRCODE='P8701'; END IF;
  PERFORM bitdx_v2_authority.check_approved_close_pair_now_v1(a,true);
  RETURN NULL;
 END $commit$;
