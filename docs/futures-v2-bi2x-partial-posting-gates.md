@@ -172,3 +172,24 @@ restart cannot be reported as positive activated CAS, payout or Kafka tests.
    logical outcomes. Verify unchanged unrelated custody and no second
    payout after identical lost-reply retries. These numbers are test
    expectations, not observed partial payouts.
+
+### Compound fixture-only approval and terminal cash bridge
+
+`futures_v2_ordinary_compound_close_contract_v2.sql` cannot install outside
+the owned local test database. It defines a fresh independently verified
+demo grant covering two distinct effect/approval IDs, the same owner pair
+and exact original versions, the recovery identity and one exact-currency
+custody allocation. The terminal path may use that grant only when the
+original slice's three permit consumptions and both exact next-version
+physical heads exist. The terminal cash admission check binds the exact
+funded pool/version, the two current head digests, quantities and entry
+bases, and the terminal P&L under the same loss/zero-fee rules. The shared
+movement projection preserves separate V1, slice and terminal identities
+in the contiguous cash-chain calculation.
+
+There is still no signed grant importer or terminal three-party physical
+permit consumer. Both new economic insertions remain hard denied, and the
+compound physical audit refuses terminal cash until the terminal native CAS
+and its physical permit consumption are composed. This fixture does not
+execute partial money movement, terminal re-close or Kafka, and it neither
+replaces the legacy guards nor grants access to an existing runtime role.
