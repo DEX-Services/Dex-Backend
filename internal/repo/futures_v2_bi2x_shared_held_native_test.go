@@ -457,6 +457,9 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 	}
 	if os.Getenv("BITDX_BI2X_HELD_PUBLICATION_NATIVE") == "1" {
 		runNativeBI2XHeldPublication(t, ctx, admin, id, pins.RuntimeDigest, p.EffectID, work)
+		// The publication rehearsal performs another real cold restart.
+		writer.Reset()
+		fresh = reader(pins)
 	}
 	do(`UPDATE bitdx_v2_authority.ordinary_bi2x_held_approvals_v1 SET revoked=true WHERE symbol=$1`, id.Symbol)
 	if _, e := fresh.Read(ctx, id, req); !errors.Is(e, ErrStandardV2WriteConflict) {
