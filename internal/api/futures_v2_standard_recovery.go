@@ -20,12 +20,28 @@ type StandardRecoveryRead func(context.Context, repo.StandardV2WriteIdentity, re
 // NewStandardV2RecoveryEndpoint is mounted only on the separately configured
 // private TLS 1.3 listener. It never admits an order or performs a wallet write.
 func NewStandardV2RecoveryEndpoint(grants []StandardV2SettlementEndpointGrant, read StandardRecoveryRead) (http.Handler, error) {
-	if read == nil || len(grants) == 0 || len(grants) > 9 {
+	return newScopedV2RecoveryEndpoint(grants, read, StandardFuturesV2RecoveryPath, 9, standardV2SettlementContract.MatchString)
+}
+
+// Construct only an explicitly held BI2X endpoint. Neither standard service
+// mounts it; the usual private route never accepts a BI2X grant.
+const BI2XHeldRecoveryPath = "/internal/v2/futures/bi2x/held/recovery"
+
+func NewBI2XHeldRecoveryEndpoint(grant StandardV2SettlementEndpointGrant, allowedHeld bool, read StandardRecoveryRead) (http.Handler, error) {
+	if !allowedHeld {
+		return nil, errors.New("held BI2X recovery is disabled")
+	}
+	return newScopedV2RecoveryEndpoint([]StandardV2SettlementEndpointGrant{grant}, read, BI2XHeldRecoveryPath, 1,
+		func(s string) bool { return s == repo.BI2XHeldSymbol })
+}
+
+func newScopedV2RecoveryEndpoint(grants []StandardV2SettlementEndpointGrant, read StandardRecoveryRead, path string, max int, accept func(string) bool) (http.Handler, error) {
+	if read == nil || len(grants) == 0 || len(grants) > max {
 		return nil, errors.New("private Futures V2 recovery requires explicit scopes")
 	}
 	byContract := make(map[string]StandardV2SettlementEndpointGrant, len(grants))
 	for _, g := range grants {
-		if !standardV2SettlementContract.MatchString(g.Contract) || !standardV2SettlementWriter.MatchString(g.Writer) ||
+		if !accept(g.Contract) || !standardV2SettlementWriter.MatchString(g.Writer) ||
 			!standardV2SettlementIdentity.MatchString(g.ReleaseRef) || g.ReleaseEpoch < 1 || !validSettlementClientURI(g.ClientURI) ||
 			byContract[g.Contract].Contract != "" {
 			return nil, errors.New("invalid or duplicate Futures V2 recovery grant")
@@ -35,7 +51,7 @@ func NewStandardV2RecoveryEndpoint(grants []StandardV2SettlementEndpointGrant, r
 	return http.HandlerFunc(func(out http.ResponseWriter, req *http.Request) {
 		out.Header().Set("Cache-Control", "private, no-store")
 		out.Header().Set("X-Content-Type-Options", "nosniff")
-		if req.URL.EscapedPath() != StandardFuturesV2RecoveryPath || req.URL.RawQuery != "" || req.URL.ForceQuery {
+		if req.URL.EscapedPath() != path || req.URL.RawQuery != "" || req.URL.ForceQuery {
 			http.NotFound(out, req)
 			return
 		}

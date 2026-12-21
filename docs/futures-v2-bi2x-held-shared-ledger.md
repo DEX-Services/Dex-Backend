@@ -67,3 +67,10 @@ interfaces stay closed to BI2X. Then test actual same-build enable, restart,
 drain, settlement, protected cancel/close and rollback with public trading
 closed and no real orders. Draft SQL or synthetic signed evidence does not
 authorize any deployment, real funding or public opening.
+
+The optional private `/internal/v2/futures/bi2x/held/recovery` constructor
+uses a single BI2X grant and the separately scoped reader with the exact
+canonical recovery envelope. The native fixture proves it across verified
+mTLS to the same shared ledger after PostgreSQL restart. Wrong writer,
+standard path, and alternate market are denied. It remains unmounted by
+normal startup and does not provide a public or wallet-write route.

@@ -361,6 +361,28 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 	if e != nil || total != 10 || btcCash != 70000000 || bi2xCash != 40000000 || before != prior() {
 		t.Fatal("shared book identity or exact custody shifted", e)
 	}
+	// Run the actual separate private listener against this same cold native
+	// SQL cluster before revoking its original independently signed scope.
+	underlay := filepath.Join(work, "bi2x-shared-https-probe")
+	probeInfo, e := os.Lstat(underlay)
+	if e != nil || !probeInfo.Mode().IsRegular() || probeInfo.Mode().Perm() != 0700 {
+		t.Fatal("not an owned private API test executable")
+	}
+	cfg, e := json.Marshal(struct {
+		Pins     BI2XHeldRecoveryPins
+		ID       StandardV2WriteIdentity
+		Req      StandardV2RecoveryRequest
+		Snapshot []byte
+	}{pins, id, req, recovered.Snapshot})
+	if e != nil || os.WriteFile(filepath.Join(work, "bi2x-shared-probe-evidence.json"), cfg, 0600) != nil {
+		t.Fatal("could not save temporary native proof input", e)
+	}
+	run := exec.CommandContext(ctx, underlay, "-test.run", "^TestNativeBI2XSharedHeldPrivateRecovery$", "-test.v")
+	if output, e := run.CombinedOutput(); e != nil {
+		t.Fatalf("actual held BI2X mTLS to same shared ledger: %v %s", e, output)
+	} else {
+		t.Logf("%s", output)
+	}
 	do(`UPDATE bitdx_v2_authority.ordinary_bi2x_held_approvals_v1 SET revoked=true WHERE symbol=$1`, id.Symbol)
 	if _, e := fresh.Read(ctx, id, req); !errors.Is(e, ErrStandardV2WriteConflict) {
 		t.Fatal("revoked BI2X evidence served", e)

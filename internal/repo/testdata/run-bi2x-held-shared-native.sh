@@ -106,4 +106,6 @@ export DEX_BI2X_SHARED_READER_DSN="host=127.0.0.1 port=$port dbname=$dbname user
 export DEX_BI2X_SHARED_STOCK_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_recovery_caller password=$stockpass sslmode=verify-full sslrootcert=$work/server.crt"
 export DEX_BI2X_SHARED_TEST_DIR="$work"
 export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off
+go test -race -c -o "$work/bi2x-shared-https-probe" ./internal/api
+chmod 700 "$work/bi2x-shared-https-probe"
 go test -race -count=1 ./internal/repo -run '^TestNativeBI2XHeldSharedCanonicalLedger$' -v
