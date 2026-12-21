@@ -71,21 +71,21 @@ func standardV2CommandScope(id StandardV2WriteIdentity, c w.Command) bool {
 	return false
 }
 
-func isStandardV2Fenced(ctx context.Context, tx pgx.Tx, id StandardV2WriteIdentity, tokenSHA []byte) (bool, error) {
+func (s *standardV2AuthorityClient) isStandardV2Fenced(ctx context.Context, tx pgx.Tx, id StandardV2WriteIdentity, tokenSHA []byte) (bool, error) {
 	var active, exact int64
 	e := tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE writer_generation=$4 AND writer_id=$5
 	  AND approved_order_mode=$6 AND lease_token_sha256=$7)
-	FROM bitdx_v2_authority.settlement_writer_fences_v2
+	FROM bitdx_v2_authority.`+s.writeViews()[1]+`
 	WHERE release_ref=$1 AND symbol=$2 AND release_epoch=$3 AND active
 	  AND lease_issued_at<=clock_timestamp() AND lease_expires_at>clock_timestamp()`,
 		id.ReleaseRef, id.Symbol, id.ReleaseEpoch, id.Generation, id.WriterID, id.OrderMode, tokenSHA).Scan(&active, &exact)
 	return active == 1 && exact == 1, e
 }
 
-func readStandardV2Effect(ctx context.Context, tx pgx.Tx, effect string) (standardSettlementEffect, bool, error) {
+func (s *standardV2AuthorityClient) readStandardV2Effect(ctx context.Context, tx pgx.Tx, effect string) (standardSettlementEffect, bool, error) {
 	rows, e := tx.Query(ctx, `SELECT effect_id,release_ref,symbol,writer_id,order_mode,approval_ref,release_epoch,
 	writer_generation,command_sha256,receipt,sealed,authority_audited
-	FROM bitdx_v2_authority.settlement_effect_receipts_v2 WHERE effect_id=$1`, effect)
+	FROM bitdx_v2_authority.`+s.writeViews()[2]+` WHERE effect_id=$1`, effect)
 	if e != nil {
 		return standardSettlementEffect{}, false, e
 	}
@@ -138,7 +138,8 @@ func (s *StandardV2SettlementReleaseReader) ExecuteStandardFuturesV2(ctx context
 		return out, w.ErrUnavailable
 	}
 	if !s.client.symbols[id.Symbol] || id.ReleaseRef != s.client.release || id.ReleaseEpoch != s.client.epoch || id.Generation <= 0 ||
-		!standardV2WriterID.MatchString(id.WriterID) || !standardV2WriterLeaseToken.MatchString(id.LeaseToken) || !standardV2CommandScope(id, c) {
+		!standardV2WriterID.MatchString(id.WriterID) || !standardV2WriterLeaseToken.MatchString(id.LeaseToken) || !standardV2CommandScope(id, c) ||
+		(s.client.ownedOpeningOnly() && (c.Kind != "execute" || id.OrderMode != "LIMIT_GTC")) {
 		return out, w.ErrInvalid
 	}
 	raw, e := json.Marshal(c)
@@ -157,14 +158,14 @@ func (s *StandardV2SettlementReleaseReader) ExecuteStandardFuturesV2(ctx context
 	if e != nil || !slices.Contains(g.modes, id.OrderMode) {
 		return out, w.ErrUnavailable
 	}
-	ok, e := isStandardV2Fenced(ctx, tx, id, tokenSHA[:])
+	ok, e := s.client.isStandardV2Fenced(ctx, tx, id, tokenSHA[:])
 	if e != nil {
 		return out, w.ErrUnavailable
 	}
 	if !ok {
 		return out, w.ErrConflict
 	}
-	actual, replay, e := readStandardV2Effect(ctx, tx, c.EffectID)
+	actual, replay, e := s.client.readStandardV2Effect(ctx, tx, c.EffectID)
 	if e != nil {
 		return out, w.ErrUnavailable
 	}
@@ -177,7 +178,11 @@ func (s *StandardV2SettlementReleaseReader) ExecuteStandardFuturesV2(ctx context
 		// The separate authority checks the canonical proof and locks
 		// the active fence, scoped order/lot, wallet and immutable effect.
 		// The token itself never crosses the PostgreSQL adapter.
-		e = tx.QueryRow(ctx, `SELECT bitdx_v2_authority.apply_proven_settlement_v2($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		applySQL := `SELECT bitdx_v2_authority.apply_proven_settlement_v2($1,$2,$3,$4,$5,$6,$7,$8,$9)`
+		if s.client.ownedOpeningOnly() {
+			applySQL = `SELECT bitdx_v2_authority.apply_owned_opening_settlement_v1($1,$2,$3,$4,$5,$6,$7,$8,$9)`
+		}
+		e = tx.QueryRow(ctx, applySQL,
 			id.ReleaseRef, id.Symbol, id.ReleaseEpoch, id.Generation, id.WriterID, id.OrderMode, c.EffectID, raw, tokenSHA[:]).Scan(&applied)
 		if e != nil {
 			var pgErr *pgconn.PgError
@@ -197,7 +202,7 @@ func (s *StandardV2SettlementReleaseReader) ExecuteStandardFuturesV2(ctx context
 			return out, w.ErrUnavailable
 		}
 		var exists bool
-		actual, exists, e = readStandardV2Effect(ctx, tx, c.EffectID)
+		actual, exists, e = s.client.readStandardV2Effect(ctx, tx, c.EffectID)
 		if e != nil || !exists || !actual.boundTo(id, c, g.approval, commandSHA[:], false) {
 			return out, w.ErrUnavailable
 		}
@@ -209,7 +214,7 @@ func (s *StandardV2SettlementReleaseReader) ExecuteStandardFuturesV2(ctx context
 	if e != nil || g2.approval != g.approval || !slices.Contains(g2.modes, id.OrderMode) {
 		return out, w.ErrUnavailable
 	}
-	ok, e = isStandardV2Fenced(ctx, tx, id, tokenSHA[:])
+	ok, e = s.client.isStandardV2Fenced(ctx, tx, id, tokenSHA[:])
 	if e != nil {
 		return out, w.ErrUnavailable
 	}

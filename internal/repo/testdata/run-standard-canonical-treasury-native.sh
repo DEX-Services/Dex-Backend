@@ -136,6 +136,28 @@ GRANT EXECUTE ON FUNCTION bitdx_v2_authority.dispatch_ordinary_owned_v1(text,big
  TO bitdx_futures_v2_owned_caller;
 SQL
  export DEX_CANONICAL_OWNED_HTTP_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_owned_caller password=$ownedpass sslmode=verify-full sslrootcert=$work/server.crt"
+ if [ "${BITDX_NATIVE_OWNED_OPENING_SETTLEMENT:-0}" = 1 ]; then
+  [ "${BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF:-0}" = 1 ] || exit 2
+  psql -f internal/repo/sql/futures_v2_ordinary_opening_settlement_binding_v1.sql
+  openingpass=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+  psql -v openingpass="$openingpass" <<'SQL'
+CREATE ROLE bitdx_futures_v2_opening_caller LOGIN PASSWORD :'openingpass';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_opening_caller;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.apply_owned_opening_settlement_v1(text,text,bigint,bigint,text,text,text,bytea,bytea)
+ TO bitdx_futures_v2_opening_caller;
+GRANT SELECT ON bitdx_v2_authority.owned_opening_write_grants_v1,
+ bitdx_v2_authority.owned_opening_writer_fences_v1,bitdx_v2_authority.owned_opening_effect_receipts_v1
+ TO bitdx_futures_v2_opening_caller;
+SET ROLE bitdx_futures_v2_wallet_authority;
+INSERT INTO bitdx_v2_authority.owned_opening_release_v1
+ (release_ref,release_epoch,symbol,approval_ref,custody_ref,cash_reconciliation_ref,recovery_ref,procedure_review_ref,
+  approved_at,expires_at,authority_verified,custody_verified,cash_reconciled,writer_fenced,recovery_verified,procedures_verified)
+ VALUES('canonical-fixture-release',11,'BTC-BI2XUSD','fixture-opening-approval','fixture-opening-custody',
+  'fixture-cash','fixture-recovery','fixture-proc',clock_timestamp(),clock_timestamp()+interval '5 minutes',
+  true,true,true,true,true,true);
+SQL
+  export DEX_CANONICAL_OPENING_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_opening_caller password=$openingpass sslmode=verify-full sslrootcert=$work/server.crt"
+ fi
  if [ "${BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF:-0}" = 1 ]; then
   psql -f internal/repo/sql/futures_v2_ordinary_gateway_issuer_v1.sql
   issuerpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')

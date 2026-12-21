@@ -17,11 +17,13 @@ import (
 // authority provisions its own functions, release grants, canonical custody and audit;
 // this client neither bootstraps a procedure nor uses the lab wallet store.
 const (
-	standardWriteSchema    = "bitdx_v2_authority"
-	standardTreasuryRole   = "bitdx_futures_v2_treasury_caller"
-	standardSettlementRole = "bitdx_futures_v2_settlement_caller"
-	standardTreasuryProc   = "bitdx_v2_authority.allocate_ordinary_treasury_v1(uuid,text,text,text,bigint,bigint)"
-	standardSettlementProc = "bitdx_v2_authority.apply_proven_settlement_v2(text,text,bigint,bigint,text,text,text,bytea,bytea)"
+	standardWriteSchema             = "bitdx_v2_authority"
+	standardTreasuryRole            = "bitdx_futures_v2_treasury_caller"
+	standardSettlementRole          = "bitdx_futures_v2_settlement_caller"
+	standardTreasuryProc            = "bitdx_v2_authority.allocate_ordinary_treasury_v1(uuid,text,text,text,bigint,bigint)"
+	StandardV2OpeningSettlementRole = "bitdx_futures_v2_opening_caller"
+	standardOpeningSettlementProc   = "bitdx_v2_authority.apply_owned_opening_settlement_v1(text,text,bigint,bigint,text,text,text,bytea,bytea)"
+	standardSettlementProc          = "bitdx_v2_authority.apply_proven_settlement_v2(text,text,bigint,bigint,text,text,text,bytea,bytea)"
 )
 
 var (
@@ -67,6 +69,30 @@ func NewStandardV2SettlementReleaseReader(ctx context.Context, dsn string, scope
 	return &StandardV2SettlementReleaseReader{client: c}, nil
 }
 
+// NewStandardV2OpeningSettlementReleaseReader selects the canonical owned-opening ABI.
+func NewStandardV2OpeningSettlementReleaseReader(ctx context.Context, dsn string, scope StandardV2WriteScope) (*StandardV2SettlementReleaseReader, error) {
+	c, e := newStandardV2AuthorityClient(ctx, dsn, scope, StandardV2OpeningSettlementRole, "settlement", standardOpeningSettlementProc)
+	if e != nil {
+		return nil, e
+	}
+	return &StandardV2SettlementReleaseReader{client: c}, nil
+}
+
+func (s *standardV2AuthorityClient) ownedOpeningOnly() bool {
+	return s.proc == standardOpeningSettlementProc
+}
+
+func (s *standardV2AuthorityClient) writeViews() []string {
+	switch {
+	case s.ownedOpeningOnly():
+		return []string{"owned_opening_write_grants_v1", "owned_opening_writer_fences_v1", "owned_opening_effect_receipts_v1"}
+	case s.purpose == "ordinary-treasury":
+		return []string{"write_grants_v1", "ordinary_treasury_receipts_v1", "ordinary_treasury_capabilities_v1"}
+	default:
+		return []string{"write_grants_v1", "settlement_writer_fences_v2", "settlement_effect_receipts_v2"}
+	}
+}
+
 func newStandardV2AuthorityClient(ctx context.Context, dsn string, scope StandardV2WriteScope, role, purpose, proc string) (*standardV2AuthorityClient, error) {
 	symbols, e := ParseOrdinaryClearingAdminScope(scope.SymbolsCSV)
 	if e != nil || !ordinaryReleaseReference.MatchString(scope.ReleaseRef) || scope.Epoch < 1 || strings.TrimSpace(dsn) == "" {
@@ -101,6 +127,7 @@ func (s *StandardV2SettlementReleaseReader) Close() { s.client.pool.Close() }
 // SECURITY DEFINER search path every transaction. It rejects direct table
 // mutation grants, schema CREATE, owner membership and public EXECUTE.
 func (s *standardV2AuthorityClient) begin(ctx context.Context, mode pgx.TxAccessMode) (pgx.Tx, error) {
+	views := s.writeViews()
 	tx, e := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, AccessMode: mode})
 	if e != nil {
 		return nil, ErrStandardV2WriteUnavailable
@@ -126,23 +153,18 @@ func (s *standardV2AuthorityClient) begin(ctx context.Context, mode pgx.TxAccess
 	    WHERE ts.nspname NOT LIKE 'pg_%' AND ts.nspname<>'information_schema' AND t.relkind IN ('r','p','v','m','f')
 	    AND (has_table_privilege(r.oid,t.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER') OR
 	         has_any_column_privilege(r.oid,t.oid,'INSERT,UPDATE') OR
-	         (NOT (ts.nspname=$2 AND t.relkind='v' AND (t.relname='write_grants_v1' OR
-	            ($5='ordinary-treasury' AND t.relname IN ('ordinary_treasury_receipts_v1','ordinary_treasury_capabilities_v1')) OR
-	            ($5='settlement' AND t.relname IN ('settlement_writer_fences_v2','settlement_effect_receipts_v2')))) AND
+	         (NOT (ts.nspname=$2 AND t.relkind='v' AND t.relname=ANY($5::text[])) AND
 	          has_any_column_privilege(r.oid,t.oid,'SELECT'))))
 	FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
 	JOIN pg_catalog.pg_roles r ON r.rolname=current_user JOIN pg_catalog.pg_roles owner ON owner.oid=p.proowner
-	WHERE p.oid=to_regprocedure($3)`, s.role, standardWriteSchema, s.proc, ordinaryStandardAuthority, s.purpose).Scan(&approved)
+	WHERE p.oid=to_regprocedure($3)`, s.role, standardWriteSchema, s.proc, ordinaryStandardAuthority, views).Scan(&approved)
 	if e != nil || !approved {
 		_ = tx.Rollback(ctx)
 		return nil, ErrStandardV2WriteUnavailable
 	}
 	// Catalog/ownership is checked for each required non-updatable view.
-	views := []string{"write_grants_v1"}
 	if s.purpose == "ordinary-treasury" {
-		views = append(views, "ordinary_treasury_receipts_v1")
-	} else {
-		views = append(views, "settlement_writer_fences_v2", "settlement_effect_receipts_v2")
+		views = views[:2] // optional read-only capability view does not gate writes
 	}
 	var n int
 	e = tx.QueryRow(ctx, `SELECT count(*) FROM pg_catalog.pg_class v JOIN pg_catalog.pg_namespace n ON v.relnamespace=n.oid
@@ -163,7 +185,7 @@ type standardV2Grant struct {
 }
 
 func (s *standardV2AuthorityClient) grant(ctx context.Context, tx pgx.Tx, symbol string) (standardV2Grant, error) {
-	rows, e := tx.Query(ctx, `SELECT approval_ref,maximum_raw,approved_order_modes FROM bitdx_v2_authority.write_grants_v1
+	rows, e := tx.Query(ctx, `SELECT approval_ref,maximum_raw,approved_order_modes FROM bitdx_v2_authority.`+s.writeViews()[0]+`
 	WHERE purpose=$1 AND symbol=$2 AND release_ref=$3 AND release_epoch=$4
 	AND contract_version=1 AND ledger_mode='standard-wallet-v2' AND currency='BI2XUSD' AND release_state='ACTIVE'
 	AND approved_at<=clock_timestamp() AND expires_at>clock_timestamp()
@@ -215,7 +237,8 @@ type StandardV2SettlementRelease struct {
 // check is not a writer lease, proof of currently available funds, or an
 // activation or routing decision.
 func (s *StandardV2SettlementReleaseReader) Verify(ctx context.Context, symbol string, modes []string) (StandardV2SettlementRelease, error) {
-	if !s.client.symbols[symbol] || !validStandardV2OrderModes(modes) {
+	if !s.client.symbols[symbol] || !validStandardV2OrderModes(modes) ||
+		(s.client.ownedOpeningOnly() && !slices.Equal(modes, []string{"LIMIT_GTC"})) {
 		return StandardV2SettlementRelease{}, ErrStandardV2WriteInvalid
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)

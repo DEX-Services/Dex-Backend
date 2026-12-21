@@ -267,6 +267,25 @@ func nativeGatewayOwnedRoute(t *testing.T, admin *pgxpool.Pool, owned http.Handl
 	if e != nil {
 		t.Fatal(e)
 	}
+	if os.Getenv("BITDX_NATIVE_OWNED_OPENING_SETTLEMENT") == "1" {
+		dsn := os.Getenv("DEX_CANONICAL_OPENING_DSN")
+		pg, err := pgxpool.ParseConfig(dsn)
+		if err != nil || pg.ConnConfig.User != repo.StandardV2OpeningSettlementRole || pg.ConnConfig.Host != "127.0.0.1" ||
+			pg.ConnConfig.Port != admin.Config().ConnConfig.Port || pg.ConnConfig.Database != admin.Config().ConnConfig.Database ||
+			pg.ConnConfig.TLSConfig == nil || pg.ConnConfig.TLSConfig.InsecureSkipVerify || len(pg.ConnConfig.Fallbacks) != 0 {
+			t.Fatal("not a disposable owned-opening TLS settlement role")
+		}
+		a, err := repo.NewStandardV2OpeningSettlementReleaseReader(context.Background(), dsn,
+			repo.StandardV2WriteScope{ReleaseRef: g.ReleaseRef, Epoch: g.ReleaseEpoch, SymbolsCSV: g.Contract})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(a.Close)
+		settle, err = NewStandardV2AuthoritativeWalletEndpoint([]StandardV2SettlementEndpointGrant{g}, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	mux := http.NewServeMux()
 	mux.Handle(StandardFuturesV2SettlementPath, settle)
 	mux.Handle(StandardFuturesV2OwnedPath, owned)

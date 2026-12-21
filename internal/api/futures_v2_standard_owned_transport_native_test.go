@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -221,11 +222,90 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	m.TradeID = "changed-native-proof-trade"
 	req.Payload, _ = json.Marshal(m)
 	use(srv, client, req, "", gen, nil, 409)
+	ownedOpening := os.Getenv("BITDX_NATIVE_OWNED_OPENING_SETTLEMENT") == "1"
+	var openingCmd w.Command
+	var openingInitial StandardV2SettlementEndpointResult
+	if ownedOpening {
+		reader, err := repo.NewStandardV2OpeningSettlementReleaseReader(ctx, os.Getenv("DEX_CANONICAL_OPENING_DSN"),
+			repo.StandardV2WriteScope{ReleaseRef: release, Epoch: ep, SymbolsCSV: symbol})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		if _, err = reader.Verify(ctx, symbol, []string{"LIMIT_GTC"}); err == nil {
+			t.Fatal("default inactive opening binding was accepted")
+		}
+		if _, err = admin.Exec(ctx, "UPDATE bitdx_v2_authority.owned_opening_release_v1 SET active=true"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = reader.Verify(ctx, symbol, []string{"LIMIT_GTC"}); err != nil {
+			t.Fatal(err)
+		}
+		identity := repo.StandardV2WriteIdentity{WriterID: writer, Symbol: symbol, ReleaseRef: release, ReleaseEpoch: ep, Generation: gen, LeaseToken: token, OrderMode: "LIMIT_GTC"}
+		var reserve w.Command
+		if json.Unmarshal(maker.Payload, &reserve) != nil {
+			t.Fatal("fixture reserve decode failed")
+		}
+		if _, err = reader.ExecuteStandardFuturesV2(ctx, identity, reserve); !errors.Is(err, w.ErrInvalid) {
+			t.Fatal("dedicated opening role accepted direct reserve", err)
+		}
+		// Stage a real application that reaches both holds and audit, then let
+		// release approval expire before PostgreSQL's deferred COMMIT check.
+		openingCmd = w.Command{Version: 2, Kind: "execute", EffectID: p.EffectID, EvidenceID: p.EvidenceID, Symbol: symbol}
+		wire, _ := json.Marshal(openingCmd)
+		lease := sha256.Sum256([]byte(token))
+		tx, err := admin.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err = tx.Exec(ctx, "UPDATE bitdx_v2_authority.owned_opening_release_v1 SET expires_at=clock_timestamp()+interval '2 seconds'"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.Exec(ctx, "SET LOCAL ROLE bitdx_futures_v2_opening_caller"); err != nil {
+			t.Fatal(err)
+		}
+		var fresh bool
+		if err = tx.QueryRow(ctx, "SELECT bitdx_v2_authority.apply_owned_opening_settlement_v1($1,$2,$3,$4,$5,'LIMIT_GTC',$6,$7,$8)",
+			release, symbol, ep, gen, writer, p.EffectID, wire, lease[:]).Scan(&fresh); err != nil || !fresh {
+			t.Fatal("native opening did not reach deferred verification", err)
+		}
+		if _, err = tx.Exec(ctx, "SELECT pg_sleep(2.1)"); err != nil {
+			t.Fatal(err)
+		}
+		if err = tx.Commit(ctx); err == nil {
+			t.Fatal("expired opening release committed")
+		}
+		var n int
+		if err = admin.QueryRow(ctx, "SELECT (SELECT count(*) FROM bitdx_v2_authority.owned_opening_settlement_audit_v1)+(SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1)+(SELECT count(*) FROM bitdx_v2_authority.ordinary_position_holds_v1)").Scan(&n); err != nil || n != 0 {
+			t.Fatal("expired transaction leaked opening artifacts", n, err)
+		}
+		changed := openingCmd
+		changed.EvidenceID += "-changed"
+		if _, err = reader.ExecuteStandardFuturesV2(ctx, identity, changed); !errors.Is(err, w.ErrConflict) {
+			t.Fatal("changed execution did not fail exact proof", err)
+		}
+		// The original Treasury role has no execute access to the new binding,
+		// and the new role must fail admission if it is accidentally broadened.
+		if err = admin.QueryRow(ctx, "SELECT (has_function_privilege('bitdx_futures_v2_treasury_caller','bitdx_v2_authority.apply_owned_opening_settlement_v1(text,text,bigint,bigint,text,text,text,bytea,bytea)','EXECUTE'))::integer").Scan(&n); err != nil || n != 0 {
+			t.Fatal("Treasury can execute opening settlement", n, err)
+		}
+		if _, err = admin.Exec(ctx, "GRANT SELECT ON bitdx_v2_authority.owned_opening_release_v1 TO bitdx_futures_v2_opening_caller"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = reader.Verify(ctx, symbol, []string{"LIMIT_GTC"}); err == nil {
+			t.Fatal("opening role with direct custody metadata access was accepted")
+		}
+		if _, err = admin.Exec(ctx, "REVOKE SELECT ON bitdx_v2_authority.owned_opening_release_v1 FROM bitdx_futures_v2_opening_caller"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// The role-guarded proof route did not execute the fill. Exercise the
 	// existing canonical wallet as the fixture's independent effect owner.
 	if os.Getenv("BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF") == "1" {
 		cmd := w.Command{Version: 2, Kind: "execute", EffectID: p.EffectID, Symbol: symbol, EvidenceID: p.EvidenceID}
 		initial := nativeGatewayFixtureExecute(t, ctx, client, srv.URL, writer, token, gen, cmd)
+		openingInitial = initial
 		exact := nativeGatewayFixtureExecute(t, ctx, client, srv.URL, writer, token, gen, cmd)
 		if !exact.Replayed || exact.EffectID != initial.EffectID || exact.CommandDigest != initial.CommandDigest || exact.WriterEpoch != initial.WriterEpoch {
 			t.Fatal("same native settlement did not return its original exact receipt")
@@ -265,6 +345,16 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	authority = nextAuthority
 	restarted, restartedClient := server(uri)
 	originalAuthority.Close()
+	if ownedOpening {
+		got := nativeGatewayFixtureExecute(t, ctx, restartedClient, restarted.URL, writer, nextToken, gen+1, openingCmd)
+		if !got.Replayed || got.WriterEpoch != openingInitial.WriterEpoch || got.CommandDigest != openingInitial.CommandDigest {
+			t.Fatal("successor did not recover original opening receipt", got)
+		}
+		var audit int
+		if err := admin.QueryRow(ctx, "SELECT count(*) FROM bitdx_v2_authority.owned_opening_settlement_audit_v1").Scan(&audit); err != nil || audit != 1 {
+			t.Fatal("exact opening did not write one audit", audit, err)
+		}
+	}
 	actual := use(restarted, restartedClient, maker, tkt(maker.ApprovalID), gen+1, nil, 200).Receipt
 	if actual == nil || *actual != *retry.Receipt {
 		t.Fatalf("next generation did not receive original reserve proof: %#v", actual)

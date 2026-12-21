@@ -61,20 +61,21 @@ type publicationConfig struct {
 }
 
 type config struct {
-	Version         int                   `json:"version"`
-	Enabled         bool                  `json:"enabled"`
-	Listen          string                `json:"listen"`
-	ServerName      string                `json:"serverName"`
-	ServerURI       string                `json:"serverURI"`
-	CertificateFile string                `json:"certificateFile"`
-	PrivateKeyFile  string                `json:"privateKeyFile"`
-	ServerCAFile    string                `json:"serverCAFile"`
-	ClientCAFile    string                `json:"clientCAFile"`
-	DatabaseDSNFile string                `json:"databaseDSNFile"`
-	Grants          []grantConfig         `json:"grants"`
-	Recovery        *recoveryConfig       `json:"recovery,omitempty"`
-	OwnedAuthority  *ownedAuthorityConfig `json:"ownedAuthority,omitempty"`
-	Publication     *publicationConfig    `json:"publication,omitempty"`
+	Version                int                   `json:"version"`
+	Enabled                bool                  `json:"enabled"`
+	Listen                 string                `json:"listen"`
+	ServerName             string                `json:"serverName"`
+	ServerURI              string                `json:"serverURI"`
+	CertificateFile        string                `json:"certificateFile"`
+	PrivateKeyFile         string                `json:"privateKeyFile"`
+	ServerCAFile           string                `json:"serverCAFile"`
+	ClientCAFile           string                `json:"clientCAFile"`
+	DatabaseDSNFile        string                `json:"databaseDSNFile"`
+	OwnedOpeningSettlement bool                  `json:"ownedOpeningSettlement,omitempty"`
+	Grants                 []grantConfig         `json:"grants"`
+	Recovery               *recoveryConfig       `json:"recovery,omitempty"`
+	OwnedAuthority         *ownedAuthorityConfig `json:"ownedAuthority,omitempty"`
+	Publication            *publicationConfig    `json:"publication,omitempty"`
 }
 
 func main() {
@@ -277,13 +278,22 @@ func prepare(ctx context.Context, cfg config) (*repo.StandardV2SettlementRelease
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	dsn, err := databaseDSN(cfg.DatabaseDSNFile)
+	if cfg.OwnedOpeningSettlement && (cfg.OwnedAuthority == nil || !cfg.OwnedAuthority.Enabled || cfg.Recovery == nil || !cfg.Recovery.Enabled) {
+		return nil, nil, nil, errors.New("owned opening settlement requires canonical owned authority and recovery")
+	}
+	dsnRole := "bitdx_futures_v2_settlement_caller"
+	reader := repo.NewStandardV2SettlementReleaseReader
+	if cfg.OwnedOpeningSettlement {
+		dsnRole = repo.StandardV2OpeningSettlementRole
+		reader = repo.NewStandardV2OpeningSettlementReleaseReader
+	}
+	dsn, err := databaseDSNForRole(cfg.DatabaseDSNFile, dsnRole)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	probe, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	a, err := repo.NewStandardV2SettlementReleaseReader(probe, dsn, repo.StandardV2WriteScope{
+	a, err := reader(probe, dsn, repo.StandardV2WriteScope{
 		ReleaseRef: ref, Epoch: epoch, SymbolsCSV: strings.Join(names, ","),
 	})
 	if err != nil {
