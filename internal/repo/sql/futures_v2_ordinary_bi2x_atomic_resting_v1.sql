@@ -67,7 +67,7 @@ CREATE TABLE bitdx_v2_authority.ordinary_bi2x_atomic_resting_audit_v1 (
  intent_id text PRIMARY KEY REFERENCES bitdx_v2_authority.ordinary_bi2x_atomic_resting_permits_v1,
  order_id text NOT NULL UNIQUE REFERENCES bitdx_v2_authority.ordinary_owned_place_outcomes_v1,
  release_ref text NOT NULL,release_epoch bigint NOT NULL,symbol text NOT NULL CHECK(symbol='BI2X-BI2XUSD'),
- checkpoint_ref text NOT NULL REFERENCES bitdx_v2_authority.ordinary_recovery_checkpoints_v1,
+ checkpoint_ref text NOT NULL REFERENCES bitdx_v2_authority.ordinary_recovery_checkpoints_v1(checkpoint_ref),
  writer_id text NOT NULL,generation bigint NOT NULL,token_digest bytea NOT NULL CHECK(octet_length(token_digest)=32),
  placement_digest bytea NOT NULL UNIQUE CHECK(octet_length(placement_digest)=32),
  valid_until_ms bigint NOT NULL,
