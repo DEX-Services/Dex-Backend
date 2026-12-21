@@ -326,6 +326,134 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 	if !decodeCanonicalRecovery(out.Snapshot, &state) || len(state.Orders) != 1 || len(state.Positions) != 2 || len(state.Outbox) != 1 || state.Outbox[0].EffectID != p.EffectID {
 		t.Fatal("BI2X held state or event count differs")
 	}
+	if os.Getenv("BITDX_BI2X_RESTING_INSPECTION_NATIVE") == "1" {
+		activeCheckpoint = next
+		inspectorConfig := parse("DEX_BI2X_HELD_OPENING_INSPECTOR_DSN", BI2XHeldOpeningInspectorRole, false)
+		ownRead := link(inspectorConfig)
+		markPub, markSecret, e := ed25519.GenerateKey(rand.Reader)
+		if e != nil {
+			t.Fatal(e)
+		}
+		intentPub, intentSecret, e := ed25519.GenerateKey(rand.Reader)
+		if e != nil {
+			t.Fatal(e)
+		}
+		inspectorPins := BI2XHeldOpeningInspectionPins{HeldOnly: true, Release: rel, Epoch: int64(ep), RuntimeDigest: hex.EncodeToString(runtime[:]),
+			RecoverySigner: pub, RecoverySignerDigest: bi2xInspectionSHA(pub), MarkSigner: markPub, MarkSignerDigest: bi2xInspectionSHA(markPub),
+			IntentSigner: intentPub, IntentSignerDigest: bi2xInspectionSHA(intentPub)}
+		i, e := NewBI2XHeldOpeningInspector(ctx, os.Getenv("DEX_BI2X_HELD_OPENING_INSPECTOR_DSN"), inspectorPins)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer i.Close()
+		if _, e = NewBI2XHeldOpeningInspector(ctx, os.Getenv("DEX_BI2X_SHARED_WRITER_DSN"), inspectorPins); !errors.Is(e, ErrStandardV2WriteInvalid) {
+			t.Fatal("writer DSN substituted", e)
+		}
+		checkAudit := func() string {
+			t.Helper()
+			var v string
+			e := admin.QueryRow(ctx, `SELECT jsonb_build_array(
+			 (SELECT count(*) FROM bitdx_v2_authority.ordinary_order_holds_v1 WHERE symbol='BI2X-BI2XUSD'),
+			 (SELECT count(*) FROM bitdx_v2_authority.ordinary_hold_receipts_v1 WHERE symbol='BI2X-BI2XUSD'),
+			 (SELECT count(*) FROM bitdx_v2_authority.ordinary_owned_place_outcomes_v1 WHERE symbol='BI2X-BI2XUSD'),
+			 (SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1 WHERE symbol='BI2X-BI2XUSD'),
+			 (SELECT coalesce(sum("BI2XUSD_locked"),0) FROM public.user_balances))::text`).Scan(&v)
+			if e != nil {
+				t.Fatal(e)
+			}
+			return v
+		}
+		financeBefore := checkAudit()
+		stage := func(tag, side string, px int64, delta time.Duration, badSignature bool, wrongSnap bool) BI2XHeldOpeningInspectionRequest {
+			t.Helper()
+			a, _ := issue("fixture-bi2x-inspect-"+tag, "inspect-"+tag, side, 100000000, 100000000, px)
+			stamp := time.Now().UTC().Add(delta).UnixMilli()
+			r := BI2XHeldOpeningInspectionRequest{Symbol: id.Symbol, ReleaseRef: rel, ReleaseEpoch: int64(ep), WriterGeneration: int64(gen),
+				CheckpointRef: next, CheckpointSequence: 2, SnapshotDigest: bi2xInspectionSHA([]byte(after)),
+				Account: a.account, ClientID: a.client, IntentID: "fixture-independent-inspect-" + tag, OrderID: a.oid, Side: side, PriceRaw: px, QtyRaw: 100000000, Leverage: 5}
+			if wrongSnap {
+				r.SnapshotDigest = strings.Repeat("c", 64)
+			}
+			m := BI2XHeldInspectionMark{Version: 1, Symbol: r.Symbol, Asset: "BI2X", Quote: "BI2XUSD", RedisKey: "v2mark:BI2X", Source: "bitdxfeed:BI2X",
+				Release: rel, Writer: writerID, Checkpoint: next, SnapshotDigest: r.SnapshotDigest, ReleaseEpoch: int64(ep), WriterGeneration: int64(gen),
+				CheckpointSequence: 2, PriceRaw: 10000000000, ObservedMillis: stamp, ExpiresMillis: stamp + 3900}
+			mb, _ := json.Marshal(m)
+			marked := bi2xOpeningEvidenceMessage("native-mark", mb)
+			r.MarkDigest = bi2xInspectionSHA(marked)
+			r.CandidateDigest = r.Digest()
+			in := BI2XHeldInspectionIntent{Version: 1, Purpose: "BI2X_HELD_RESTING_PREPARE_ONLY", IntentID: r.IntentID, Symbol: r.Symbol, Mode: "ISOLATED_LIMIT", TimeInForce: "GTC",
+				Release: rel, Writer: writerID, Checkpoint: next, SnapshotDigest: r.SnapshotDigest, Account: r.Account, ClientID: r.ClientID, Side: r.Side, MarkDigest: r.MarkDigest,
+				ReleaseEpoch: int64(ep), WriterGeneration: int64(gen), CheckpointSequence: 2, PriceRaw: px, QtyRaw: r.QtyRaw, Leverage: 5, ExpiresMillis: stamp + 3800}
+			ib, _ := json.Marshal(in)
+			raw, _ := json.Marshal(r)
+			ms := ed25519.Sign(markSecret, marked)
+			if badSignature {
+				ms[0] ^= 1
+			}
+			is := ed25519.Sign(intentSecret, bi2xOpeningEvidenceMessage("resting-intent", ib))
+			do(`INSERT INTO bitdx_v2_authority.ordinary_bi2x_resting_inspection_reviews_v1 VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8)`,
+				r.IntentID, a.approval, next, raw, mb, ms, ib, is)
+			return r
+		}
+		okay := stage("safe", "LONG", 9900000000, 0, false, false)
+		review, e := i.Inspect(ctx, id, okay)
+		if e != nil || review.Request != okay || review.State != "ready" || review.OrderVersion != 0 || review.FilledRaw != 0 || review.PlacementDigest != "" {
+			t.Fatal("exact native immutable inspection not ready", e)
+		}
+		again, e := i.Inspect(ctx, id, okay)
+		if e != nil || again != review {
+			t.Fatal("exact read-only review replay changed", e)
+		}
+		h, e := json.Marshal(struct {
+			Marker  string
+			Pins    BI2XHeldOpeningInspectionPins
+			ID      StandardV2WriteIdentity
+			Request BI2XHeldOpeningInspectionRequest
+		}{"isolated-native-BI2X-inspector-no-order-writes", inspectorPins, id, okay})
+		if e != nil || os.WriteFile(filepath.Join(work, "bi2x-resting-inspection-fixture.json"), h, 0600) != nil {
+			t.Fatal("native HTTPS fixture not staged")
+		}
+		probe := exec.CommandContext(ctx, filepath.Join(work, "bi2x-shared-https-probe"), "-test.run", "^TestBI2XHeldOpeningNativeTLSInspection$", "-test.v", "-test.timeout", "7s")
+		probe.Env = append(os.Environ(), "DEX_BI2X_RESTING_HTTP_FIXTURE="+work)
+		if result, e := probe.CombinedOutput(); e != nil || !bytes.Contains(result, []byte("actual pinned TLS1.3 BI2X inspector")) {
+			t.Fatalf("native mTLS inspection: %v %s", e, result)
+		} else {
+			t.Logf("%s", result)
+		}
+		bad := okay
+		bad.IntentID = "unstaged-exact-identity"
+		bad.CandidateDigest = bad.Digest()
+		if _, e = i.Inspect(ctx, id, bad); !errors.Is(e, ErrStandardV2WriteConflict) {
+			t.Fatal("unstaged review accepted", e)
+		}
+		for _, test := range []struct {
+			tag, side     string
+			px            int64
+			delta         time.Duration
+			broken, stale bool
+		}{
+			{"cross-equal", "SHORT", 10000000000, 0, false, false},
+			{"bad-sig", "LONG", 9900000000, 0, true, false},
+			{"stale", "LONG", 9900000000, -5 * time.Second, false, false},
+			{"changed-snapshot", "LONG", 9900000000, 0, false, true},
+		} {
+			r := stage(test.tag, test.side, test.px, test.delta, test.broken, test.stale)
+			if _, e = i.Inspect(ctx, id, r); !errors.Is(e, ErrStandardV2WriteConflict) {
+				t.Fatalf("denial %s was not exact: %v", test.tag, e)
+			}
+		}
+		_, e = ownRead.Exec(ctx, `SELECT * FROM bitdx_v2_authority.ordinary_bi2x_resting_inspection_reviews_v1`)
+		checkNegative(e, "42501")
+		_, e = ownRead.Exec(ctx, `DELETE FROM bitdx_v2_authority.ordinary_order_holds_v1 WHERE false`)
+		checkNegative(e, "42501")
+		_, e = admin.Exec(ctx, `UPDATE bitdx_v2_authority.ordinary_bi2x_resting_inspection_reviews_v1 SET candidate=candidate WHERE intent_id=$1`, okay.IntentID)
+		checkNegative(e, "P8701")
+		if got := checkAudit(); got != financeBefore || before != prior() {
+			t.Fatal("read-only BI2X inspection changed canonical finance or stock lanes", financeBefore, got)
+		}
+		t.Log("native held BI2X exact signed mark+intent+current snapshot review-only ready; equality crossing, forged/expired mark and changed head denied; zero new holds/fills/receipts")
+		return
+	}
 	stockAfter, e := stockReader.Read(ctx, btc, btcReq)
 	if e != nil || !bytes.Equal(old.Snapshot, stockAfter.Snapshot) || before != prior() {
 		t.Fatal("existing BTC ledger, ordinary clearing or nine contract leases changed", e)
