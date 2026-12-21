@@ -430,7 +430,10 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 		open("low", 8_000_000_000)
 		open("high", 14_000_000_000)
 		activeCheckpoint = "fixture-bi2x-preclose-checkpoint"
-		fixtureAnchor(id, activeCheckpoint, 4)
+		beforeClose := fixtureAnchor(id, activeCheckpoint, 4)
+		if os.Getenv("BITDX_BI2X_HELD_CLOSE_MATCHER_PROBE") != "" {
+			runPrivateRecovery("preclose", StandardV2RecoveryRequest{Symbol: id.Symbol, CheckpointRef: activeCheckpoint, MinimumSequence: 4}, []byte(beforeClose))
+		}
 		const afterClose = "fixture-bi2x-postclose-checkpoint"
 		runNativeBI2XHeldPairedClose(t, ctx, admin, id, activeCheckpoint, pins.RuntimeDigest, work,
 			func() {
@@ -441,6 +444,9 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 				if e != nil || !decodeCanonicalRecovery(recovered.Snapshot, &state) || len(state.Orders) != 0 || len(state.Positions) != 4 || len(state.Outbox) != 4 ||
 					before != prior() {
 					t.Fatal("funded BI2X close changed another book or signed recovery did not reconcile", e)
+				}
+				if os.Getenv("BITDX_BI2X_HELD_CLOSE_MATCHER_PROBE") != "" {
+					runPrivateRecovery("postclose", req, recovered.Snapshot)
 				}
 			}, afterClose)
 		// The unfunded prepared close is unresolved; do not mint an empty

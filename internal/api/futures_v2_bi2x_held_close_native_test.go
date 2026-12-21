@@ -138,6 +138,7 @@ func TestNativeBI2XSharedHeldPrivateClose(t *testing.T) {
 		if checked.State != "committed" || checked.EffectID != f.Confirm.EffectID || checked.EvidenceID != f.Command.EvidenceID {
 			t.Fatal("cold close lost original immutable receipt")
 		}
+		runNativeBI2XCloseMatcher(t, ctx, root, f.Phase, f.ID, f.Pins, s.URL, mat, f.Prepare, f.Signer)
 		var replay repo.StandardV2CloseExecuteReply
 		call(BI2XHeldCloseExecutePath, gen, f.Command, 200, &replay)
 		if !replay.Receipt.Replayed || replay.Receipt.EffectID != f.Confirm.EffectID {
@@ -148,6 +149,17 @@ func TestNativeBI2XSharedHeldPrivateClose(t *testing.T) {
 	}
 	if checked.State != "absent" || checked.EffectID != f.Confirm.EffectID {
 		t.Fatal("close candidate did not start on independently confirmed absence")
+	}
+	if runNativeBI2XCloseMatcher(t, ctx, root, f.Phase, f.ID, f.Pins, s.URL, mat, f.Prepare, f.Signer) {
+		if f.Phase == "underfunded" {
+			call(BI2XHeldCloseConfirmPath, gen, f.Confirm, 409, nil)
+		} else {
+			call(BI2XHeldCloseConfirmPath, gen, f.Confirm, 200, &checked)
+			if checked.State != "committed" || checked.EffectID != f.Confirm.EffectID || checked.TradeID == "" || checked.ExecutedAt == "" {
+				t.Fatal("matcher completion did not reach an independently confirmed canonical receipt")
+			}
+		}
+		return
 	}
 	// Test-only interop can substitute the actual matcher caller here.
 	var p repo.StandardV2ClosePrepareReply

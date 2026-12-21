@@ -233,11 +233,15 @@ func runNativeBI2XHeldPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 	if snapshot() != before {
 		t.Fatal("unfunded native private endpoint changed any owned balance or closing lot")
 	}
-	poor, e := prepare.Prepare(ctx, id, unfunded)
-	if e != nil {
-		t.Fatal("legitimate second pair should stage exact authority before funding check", e)
+	// Read the exact immutable preparation produced by the live test
+	// endpoint (matcher may produce its own actual candidate bytes).
+	var evidence string
+	e = admin.QueryRow(ctx, `SELECT evidence_id FROM bitdx_v2_authority.ordinary_paired_close_proofs_v1 WHERE effect_id=$1 AND symbol=$2`,
+		unfundedRead.EffectID, id.Symbol).Scan(&evidence)
+	if e != nil || evidence == "" {
+		t.Fatal("legitimate second pair did not create exact pending authority before funding check", e)
 	}
-	_, e = execute.Execute(ctx, id, w.Command{Version: 2, Kind: "execute", Symbol: id.Symbol, EffectID: poor.EffectID, EvidenceID: poor.EvidenceID})
+	_, e = execute.Execute(ctx, id, w.Command{Version: 2, Kind: "execute", Symbol: id.Symbol, EffectID: unfundedRead.EffectID, EvidenceID: evidence})
 	if !errors.Is(e, ErrStandardV2WriteUnfunded) || before != snapshot() {
 		t.Fatal("BI2X borrowed BTC funding or changed its positions after unfunded close", e)
 	}
