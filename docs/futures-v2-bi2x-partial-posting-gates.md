@@ -65,3 +65,24 @@ same-contract pool, wrong contract/account/writer, non-exact splits, revoked
 permission, concurrent conflicts and delivery replay. Verify unchanged v1
 full-lot replay and other books. Until this evidence exists, neither a shadow
 proof pass nor old full-lot pass counts as #4d actual settlement.
+
+### Isolated proof status
+
+- Native PG18 common cash fold/insert hold: real existing demo v1 receipts
+  reconcile to the physical dedicated pool; hypothetical mixed histories are
+  validated, and both new economic insert entry points refuse.
+- Native PG18 residual proof: opening anchor from a real native demo lot,
+  followed by hypothetical partial and terminal re-close evidence; exact
+  residual collateral and terminal zero were projected, not posted.
+- Native Sydney wire fixture: the unmounted
+  `internal/futuresv2wire/bi2x_residual_publication_v2.go` parser verified
+  canonical synthetic recovery and separately signed observer test vectors.
+  It rejected the wrong contract/identity/digest/dispatch, stale scope and
+  lot version, legacy/preview aliases, and broker acknowledgment. No broker,
+  database writes, or production roles were involved in this wire fixture.
+
+The next executable integration is one disposable wallet transaction with
+both exact scoped positions and authoritative same-contract custody, a shared
+commit invariant for v1/v2 receipts, and a distinct terminal receipt. Only
+after those amounts and authorities agree can the native recovery reader and
+Kafka observer verify that actual committed effect.
