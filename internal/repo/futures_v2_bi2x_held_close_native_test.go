@@ -172,6 +172,9 @@ func runNativeBI2XHeldPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 			t.Fatal("unsupported fee/market/cross close admitted", e)
 		}
 	}
+	if os.Getenv("BITDX_BI2X_HELD_PARTIAL_PREVIEW_NATIVE") == "1" {
+		runNativeBI2XPartialPreview(t, ctx, admin, id, cp, runtime, work, feePolicy, pin, a.Pair.Long, a.Pair.Short)
+	}
 	if os.Getenv("BITDX_BI2X_HELD_PARTIAL_DENIAL_NATIVE") == "1" {
 		// The positive full-lot confirm already established current lease,
 		// fee policy, checkpoint and empty book. The fixture owner now stages

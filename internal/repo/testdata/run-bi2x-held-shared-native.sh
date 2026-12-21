@@ -149,6 +149,18 @@ SQL
  export DEX_BI2X_CLOSE_EXECUTE_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_close_executor password=$closeexecute sslmode=verify-full sslrootcert=$work/server.crt"
  export DEX_BI2X_CLOSE_CONFIRM_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_close_confirmer password=$closeconfirm sslmode=verify-full sslrootcert=$work/server.crt"
 fi
+if [ "${BITDX_BI2X_HELD_PARTIAL_PREVIEW_NATIVE:-0}" = 1 ]; then
+ [ "${BITDX_BI2X_HELD_CLOSE_NATIVE:-0}" = 1 ] || exit 2
+ psql -f internal/repo/sql/futures_v2_ordinary_partial_pair_preview_v2.sql
+ preview=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+ psql -v preview="$preview" <<'SQL'
+CREATE ROLE bitdx_futures_v2_bi2x_partial_previewer LOGIN PASSWORD :'preview';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_bi2x_partial_previewer;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.propose_ordinary_partial_projection_v2(text,text,bigint,text,bigint,text,bytea,bytea)
+ TO bitdx_futures_v2_bi2x_partial_previewer;
+SQL
+ export DEX_BI2X_PARTIAL_PREVIEW_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_partial_previewer password=$preview sslmode=verify-full sslrootcert=$work/server.crt"
+fi
 if [ "${BITDX_BI2X_HELD_PUBLICATION_NATIVE:-0}" = 1 ]; then
  [ "${BITDX_BI2X_HELD_CLOSE_NATIVE:-0}" = 1 ] || exit 2
  psql -f internal/repo/sql/futures_v2_ordinary_publication_journal_v1.sql
