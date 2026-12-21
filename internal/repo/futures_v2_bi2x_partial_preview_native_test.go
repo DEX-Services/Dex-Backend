@@ -132,17 +132,28 @@ func runNativeBI2XPartialPreview(t *testing.T, ctx context.Context, admin *pgxpo
 		t.Fatal("exact positive native no-money preview did not compute", e)
 	}
 	count(0)
+	type split struct {
+		QuantityAfter, VersionAfter, BasisReleased, BasisAfter       int64
+		RiskReleased, RiskAfter, FeeReserveReleased, FeeReserveAfter int64
+		HoldBefore, HoldAfter, Pnl                                   int64
+	}
 	var projection struct {
 		Status       string `json:"status"`
 		NativeEffect string `json:"nativeEffect"`
-		Long         struct{ QuantityAfter, VersionAfter, BasisReleased, RiskReleased, FeeReserveReleased, Pnl int64 }
-		Short        struct{ QuantityAfter, VersionAfter, BasisReleased, RiskReleased, FeeReserveReleased, Pnl int64 }
+		Long, Short  split
 		Pool         struct{ PriorCash, ProjectedCash int64 }
 	}
 	if json.Unmarshal([]byte(first), &projection) != nil || projection.Status != "PROJECTION_ONLY" || projection.NativeEffect != "none" ||
 		projection.Long.QuantityAfter != 50_000_000 || projection.Short.QuantityAfter != 50_000_000 ||
 		projection.Long.VersionAfter != 2 || projection.Short.VersionAfter != 2 || projection.Long.BasisReleased != 40_000_000 ||
-		projection.Short.BasisReleased != 50_000_000 || projection.Long.Pnl != 15_000_000 || projection.Short.Pnl != -5_000_000 ||
+		projection.Short.BasisReleased != 50_000_000 || projection.Long.BasisAfter != 40_000_000 || projection.Short.BasisAfter != 50_000_000 ||
+		projection.Long.RiskReleased != 8_000_000 || projection.Long.RiskAfter != 8_000_000 ||
+		projection.Short.RiskReleased != 10_000_000 || projection.Short.RiskAfter != 10_000_000 ||
+		projection.Long.FeeReserveReleased != 0 || projection.Long.FeeReserveAfter != 0 ||
+		projection.Short.FeeReserveReleased != 0 || projection.Short.FeeReserveAfter != 0 ||
+		projection.Long.HoldBefore-projection.Long.HoldAfter != 8_000_000 ||
+		projection.Short.HoldBefore-projection.Short.HoldAfter != 10_000_000 ||
+		projection.Long.Pnl != 15_000_000 || projection.Short.Pnl != -5_000_000 ||
 		projection.Pool.PriorCash != 40_000_000 || projection.Pool.ProjectedCash != 30_000_000 {
 		t.Fatal("exact canonical half-pair preview arithmetic diverged")
 	}

@@ -174,6 +174,11 @@ func runNativeBI2XHeldPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 	}
 	if os.Getenv("BITDX_BI2X_HELD_PARTIAL_PREVIEW_NATIVE") == "1" {
 		runNativeBI2XPartialPreview(t, ctx, admin, id, cp, runtime, work, feePolicy, pin, a.Pair.Long, a.Pair.Short)
+		// The preview intentionally cold-restarts PostgreSQL. Reopen all
+		// pre-existing role sessions before the unchanged v1 assertions.
+		prepare.client.pool.Reset()
+		execute.client.pool.Reset()
+		confirm.client.pool.Reset()
 	}
 	if os.Getenv("BITDX_BI2X_HELD_PARTIAL_DENIAL_NATIVE") == "1" {
 		// The positive full-lot confirm already established current lease,
