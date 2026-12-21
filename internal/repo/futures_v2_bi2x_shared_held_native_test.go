@@ -478,17 +478,23 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 			stagePermit := func(r BI2XHeldOpeningInspectionRequest, observe, expires int64, persist bool) packet {
 				t.Helper()
 				input := stageInputs[r.IntentID]
+				payload, payloadOK := input.payload.([]byte)
+				gateway, gatewayOK := input.gate.([]byte)
+				approved, approvalOK := input.approval.(string)
+				if !payloadOK || !gatewayOK || len(gateway) != 32 || !approvalOK || approved == "" {
+					t.Fatal("synthetic approval did not provide exact native primitive types")
+				}
 				markBytes, _ := hex.DecodeString(r.MarkDigest)
 				candidateBytes, _ := hex.DecodeString(r.CandidateDigest)
-				rc := sha256.Sum256(input.payload)
+				rc := sha256.Sum256(payload)
 				a := BI2XHeldAtomicRestingAuthority{
 					Version: 1, Purpose: "BI2X_HELD_RESTING_ATOMIC_PLACE_V1", PolicyRef: "independent-synthetic-wallet-policy",
-					ApprovalID: input.approval, IntentID: r.IntentID, Account: r.Account, ClientID: r.ClientID, Release: rel, Writer: writerID,
+					ApprovalID: approved, IntentID: r.IntentID, Account: r.Account, ClientID: r.ClientID, Release: rel, Writer: writerID,
 					Checkpoint: r.CheckpointRef, CandidateDigest: r.CandidateDigest, ReserveDigest: hex.EncodeToString(rc[:]), MarkDigest: r.MarkDigest,
 					ReleaseEpoch: int64(ep), WriterGeneration: int64(gen), CheckpointSequence: r.CheckpointSequence, ObservedMillis: observe, ExpiresMillis: expires,
 				}
 				signed := ed25519.Sign(authorityKey, a.SigningBytes())
-				o := packet{r: r, a: a, sig: signed, cmd: input.payload, ticket: [32]byte(input.gate)}
+				o := packet{r: r, a: a, sig: signed, cmd: payload, ticket: [32]byte(gateway)}
 				d := a.Digest(signed)
 				if persist {
 					do("INSERT INTO bitdx_v2_authority.ordinary_bi2x_atomic_resting_permits_v1 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)", r.IntentID, a.ApprovalID, d[:], rc[:], markBytes, candidateBytes, a.PolicyRef, observe, expires)
