@@ -187,7 +187,7 @@ func TestNativeBI2XHeldPublicationPrivate(t *testing.T) {
 			Location: repo.BI2XHeldBrokerLocation{ClusterID: f.Pins.ClusterID, Topic: f.Pins.Topic, Partition: 0, Offset: no + 100}}
 		signed := sig(ev)
 		pending := repo.StandardV2PublicationRequest{Operation: "ack", Symbol: f.Pins.Symbol, DispatchNo: no, EffectID: want,
-			EventDigest: got.EventDigest, DestinationReceiptRef: "kafka-receipt-not-witnessed", AttestationDigest: strings.Repeat("0", 64)}
+			EventDigest: got.EventDigest, DestinationReceiptRef: "kafka-receipt-not-witnessed", AttestationDigest: strings.Repeat("a", 64)}
 		send(ps, pc, BI2XHeldPublicationPath, pending, f.Token, 409, nil)
 		send(ps, pc, BI2XHeldPublicationImportPath, signed, "", 401, nil)
 		bad := sig(ev)
