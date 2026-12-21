@@ -280,3 +280,47 @@ is withheld after commit; two retries after actual PostgreSQL restart recover
 one receipt, release only 22 BI2XUSD and retain 22 BI2XUSD filled collateral.
 The standalone normal backend subprocess driver is for the matcher's real
 private held fixture only; no production integration or activation is implied.
+
+### Private approved whole-lot paired close
+
+Optional private wallet approvedClose configuration takes protected
+prepareDSNFile, executeDSNFile, confirmDSNFile and signerPublicKeyFile
+(approved canonical Ed25519 public key). Owned authority and recovery must
+already be enabled. No public /trade/order route or ordinary open endpoint
+accepts a reduction. Three distinct exact PostgreSQL roles are checked before
+the private matcher may use /internal/v2/futures/owned-close/prepare,
+/execute or /confirm. The migration does not grant roles, produce approvals,
+move Treasury funds, or enable anything.
+
+The exact upper-camel matcher pair approval is signed under the established
+BITDX_FUTURES_V2_PAIRED_CLOSE_APPROVAL_V1 domain. The wallet independently
+verifies the signature. Its separately installed DB binding also requires two
+independently staged owner consents and matching exact approval/signature
+digests. Normal login, matcher service authentication, mutable order IDs or
+a signed blob not independently staged cannot create consent. Both distinct
+prior lots must match owner, scope, version and full quantity, the signed
+economic position sides and resting maker limit, a live latest recovery
+checkpoint, no open owned market order, and the existing zero native closing
+rates. Writer generation is separate from release epoch. The narrow lane
+does not support Market, Cross, partial, mixed, nonzero-fee, liquidation, ADL,
+or a different contract's clearing funds.
+
+Prepare binds the actual matcher candidate and immutable exact wallet command
+before any settlement. Execute calls the existing canonical same-contract
+cash procedure under the exact current writer and keep-until-commit
+independently consented scope; the result and immutable audit are committed
+together. A genuinely absent effect is attestable only for the current
+approved writer and verified lots with no prior/conflicting preparation.
+An unresolved preparation is not absent and must not be rematched. A
+committed effect can be confirmed and replayed exactly; the canonical trade,
+nanosecond timestamp, original generation and prior receipt are preserved.
+No duplicate P&L, outbox or movement is created.
+
+Disposable native test: BITDX_NATIVE_APPROVED_PAIRED_CLOSE=1 with
+testdata/run-standard-paired-book-native.sh and the matching-engine checkout.
+Real standard mTLS + distinct TLS PostgreSQL roles exercise a separately
+signed staged pair, wrong consent/signature/peer and partial rejections,
+pending cannot read as absent, +30/-10 P&L drawing exactly 20 of BTC 40,
+unfunded 40 rejected with only BTC 20 available and ETH 100 untouched, and
+exact original receipt after a real PostgreSQL restart. This does not supply
+real consent production, cash, publication approval or rollout.

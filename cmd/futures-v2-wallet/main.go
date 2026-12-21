@@ -65,6 +65,14 @@ type ownedCancelConfig struct {
 	ExecutorDSNFile string `json:"executorDSNFile"`
 }
 
+type approvedCloseConfig struct {
+	Enabled             bool   `json:"enabled"`
+	PrepareDSNFile      string `json:"prepareDSNFile"`
+	ExecuteDSNFile      string `json:"executeDSNFile"`
+	ConfirmDSNFile      string `json:"confirmDSNFile"`
+	SignerPublicKeyFile string `json:"signerPublicKeyFile"`
+}
+
 type publicationConfig struct {
 	Enabled         bool                             `json:"enabled"`
 	DatabaseDSNFile string                           `json:"databaseDSNFile"`
@@ -88,6 +96,7 @@ type config struct {
 	OwnedAuthority         *ownedAuthorityConfig  `json:"ownedAuthority,omitempty"`
 	OpeningResolver        *openingResolverConfig `json:"openingResolver,omitempty"`
 	OwnedCancel            *ownedCancelConfig     `json:"ownedCancel,omitempty"`
+	ApprovedClose          *approvedCloseConfig   `json:"approvedClose,omitempty"`
 	Publication            *publicationConfig     `json:"publication,omitempty"`
 }
 
@@ -168,6 +177,19 @@ func run(ctx context.Context, args []string, status io.Writer) error {
 		mux := http.NewServeMux()
 		mux.Handle(api.StandardFuturesV2OwnedCancelResolvePath, read)
 		mux.Handle(api.StandardFuturesV2OwnedCancelExecutePath, write)
+		mux.Handle("/", handler)
+		handler = mux
+	}
+	if cfg.ApprovedClose != nil && cfg.ApprovedClose.Enabled {
+		endpoint, done, err := prepareApprovedClose(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer done()
+		mux := http.NewServeMux()
+		mux.Handle(api.StandardV2OwnedClosePreparePath, endpoint)
+		mux.Handle(api.StandardV2OwnedCloseExecutePath, endpoint)
+		mux.Handle(api.StandardV2OwnedCloseConfirmPath, endpoint)
 		mux.Handle("/", handler)
 		handler = mux
 	}
@@ -400,6 +422,73 @@ func preparePublication(ctx context.Context, cfg config) (*repo.StandardV2Public
 		return nil, nil, bad
 	}
 	return client, h, nil
+}
+
+func prepareApprovedClose(ctx context.Context, cfg config) (http.Handler, func(), error) {
+	bad := errors.New("Futures V2 private approved paired-close authority is invalid")
+	c := cfg.ApprovedClose
+	if c == nil || cfg.OwnedAuthority == nil || !cfg.OwnedAuthority.Enabled || cfg.Recovery == nil || !cfg.Recovery.Enabled {
+		return nil, nil, bad
+	}
+	raw, e := readProtectedFile(c.SignerPublicKeyFile, 256, false)
+	if e != nil {
+		return nil, nil, bad
+	}
+	s := strings.TrimSpace(string(raw))
+	key, e := base64.StdEncoding.DecodeString(s)
+	if e != nil || len(key) != ed25519.PublicKeySize || base64.StdEncoding.EncodeToString(key) != s {
+		return nil, nil, bad
+	}
+	var symbols []string
+	var g []api.StandardV2SettlementEndpointGrant
+	for _, v := range cfg.Grants {
+		symbols = append(symbols, v.Contract)
+		g = append(g, api.StandardV2SettlementEndpointGrant(v))
+	}
+	sort.Strings(symbols)
+	scope := repo.StandardV2WriteScope{ReleaseRef: cfg.Grants[0].ReleaseRef, Epoch: cfg.Grants[0].ReleaseEpoch, SymbolsCSV: strings.Join(symbols, ",")}
+	var connections []*repo.StandardV2ApprovedCloseAuthority
+	done := func() {
+		for _, a := range connections {
+			a.Close()
+		}
+	}
+	init := func(mode, path, role string) (*repo.StandardV2ApprovedCloseAuthority, error) {
+		dsn, e := databaseDSNForRole(path, role)
+		if e != nil {
+			return nil, e
+		}
+		a, e := repo.NewStandardV2ApprovedCloseAuthority(ctx, dsn, scope, mode, ed25519.PublicKey(key))
+		if e != nil {
+			return nil, e
+		}
+		connections = append(connections, a)
+		if e = a.Check(ctx); e != nil {
+			return nil, e
+		}
+		return a, nil
+	}
+	p, e := init("prepare", c.PrepareDSNFile, repo.StandardV2ClosePrepareRole)
+	if e != nil {
+		done()
+		return nil, nil, bad
+	}
+	x, e := init("execute", c.ExecuteDSNFile, repo.StandardV2CloseExecuteRole)
+	if e != nil {
+		done()
+		return nil, nil, bad
+	}
+	r, e := init("confirm", c.ConfirmDSNFile, repo.StandardV2CloseConfirmRole)
+	if e != nil {
+		done()
+		return nil, nil, bad
+	}
+	h, e := api.NewStandardV2OwnedCloseEndpoints(g, api.StandardV2CloseActions{Prepare: p.Prepare, Execute: x.Execute, Confirm: r.Confirm})
+	if e != nil {
+		done()
+		return nil, nil, bad
+	}
+	return h, done, nil
 }
 
 func prepareOwnedCancel(ctx context.Context, cfg config, execute bool) (*repo.StandardV2OwnedCancelAuthority, http.Handler, error) {

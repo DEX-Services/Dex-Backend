@@ -225,6 +225,10 @@ func runNativeStandardPairedCloseBook(t *testing.T, ctx context.Context, admin *
 	if fromTreasury {
 		allocate(false)
 	}
+	if os.Getenv("BITDX_NATIVE_APPROVED_PAIRED_CLOSE") == "1" {
+		runNativeApprovedPairedClose(t, ctx, admin, pgdir)
+		return
+	}
 	dir, e := os.MkdirTemp("/tmp", "bitdx-v2-wallet-interop-")
 	if e != nil {
 		t.Fatal(e)
