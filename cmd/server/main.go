@@ -37,6 +37,19 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	v2Release, err := loadStandardV2GatewayRelease(os.Getenv("FUTURES_V2_GATEWAY_RELEASE_FILE"))
+	if err != nil {
+		slog.Error("standard Futures V2 gateway release config rejected")
+		os.Exit(1)
+	}
+	// No reviewed held matcher provider is registered yet. Reject a
+	// requested wired config before opening any databases or services.
+	var v2Provider api.StandardFuturesV2GatewayProvider
+	if v2Release.Mode == "wired" && v2Provider == nil {
+		slog.Error("standard Futures V2 gateway requires the approved held matcher provider")
+		os.Exit(1)
+	}
+
 	pool, err := db.New(ctx, os.Getenv("POSTGRES_SERVICE_URI"))
 	if err != nil {
 		slog.Error("postgres initialization failed", "err", err)
@@ -180,6 +193,10 @@ func main() {
 	}
 	p2pSrv := &api.P2PServer{Server: srv, P2P: p2pRepo, Engine: engineClient, Fees: feesClient}
 	tradeSrv := &api.TradeServer{Server: srv, Engine: engineClient, Ledger: ledgerRepo}
+	if err := api.ConfigureStandardFuturesV2Gateway(ctx, tradeSrv, v2Release, v2Provider); err != nil {
+		slog.Error("standard Futures V2 gateway registration denied")
+		os.Exit(1)
+	}
 	feeSrv := &api.FeeServer{Server: srv, Fees: feesClient, FeeTiers: feeTierRepo, BI2XPrice: bi2xprice.NewHTTPReader()}
 	referralSrv := &api.ReferralServer{Server: srv, Referrals: referralRepo}
 	stakingSrv := &api.StakingServer{Server: srv, Staking: stakingRepo}
@@ -382,10 +399,7 @@ func main() {
 	mux.HandleFunc("/p2p/orders/appeal", p2pSrv.AppealOrder)
 	mux.HandleFunc("/p2p/orders/appeal/cancel", p2pSrv.CancelAppeal)
 	mux.HandleFunc("/p2p/listings/cancel", p2pSrv.CancelListing)
-	mux.HandleFunc("/trade/order", tradeSrv.Order)
-	mux.HandleFunc("/trade/attached-order", tradeSrv.AttachedOrder)
-	mux.HandleFunc("/trade/cancel", tradeSrv.Cancel)
-	mux.HandleFunc("/trade/amend", tradeSrv.Amend)
+	tradeSrv.RegisterMutationRoutes(mux)
 	mux.HandleFunc("/trade/orders", tradeSrv.Orders)
 	mux.HandleFunc("/trade/order-history", tradeSrv.OrderHistory)
 	mux.HandleFunc("/trade/fills", tradeSrv.Fills)

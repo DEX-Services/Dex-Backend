@@ -112,7 +112,7 @@ func (s *TradeServer) routeStandardFuturesV2Cancel(w http.ResponseWriter, r *htt
 	market := strings.ToUpper(strings.TrimSpace(req.Market))
 	symbol := strings.TrimSpace(req.Symbol)
 	configured := g != nil && market == "FUTURES" && g.symbols[symbol]
-	openingHeld := s.StandardOpeningV2 != nil && market == "FUTURES" && s.StandardOpeningV2.symbols[symbol]
+	openingHeld := s.holdsStandardV2(symbol, market) || (s.StandardOpeningV2 != nil && market == "FUTURES" && s.StandardOpeningV2.symbols[symbol])
 	explicit := strings.HasPrefix(strings.ToLower(strings.TrimSpace(req.OrderID)), "v2-") ||
 		req.V2CancelIntentID != "" || req.V2CancelConsentDigest != "" || req.V2ExpectedVersion != 0 ||
 		len(r.Header.Values("X-BitDx-V2-Gateway-Proof")) != 0

@@ -152,3 +152,33 @@ wallet operation through the injected fixture sink. The fixture drops the
 first HTTP outcome after commit, restarts PostgreSQL, and rebuilds the gateway
 and wallet connection before retrying. Production still has no corresponding
 approved sink or cancel authorization producer.
+
+### Standard backend release assembly
+
+The standard executable reads an optional protected local release file path
+from FUTURES_V2_GATEWAY_RELEASE_FILE before opening a database. No file means
+default off. The file must be a regular non-symlink absolute path inaccessible
+to group or other users; the parser rejects unknown or duplicate keys,
+ambiguous encodings, unexpected scopes, and unreviewed BI2X. The supported
+shape is version 1 with mode, exact releaseRef, releaseEpoch, comma-separated
+symbols, and operatorApprovalRef (off mode carries only its version and mode).
+These are routing inputs, not production proofs.
+
+- **Off** leaves existing legacy routes unchanged for ordinary requests.
+- **Held** fences only the listed Futures contracts. Normal order/cancel,
+  attached order and the generic background reconcile-and-submit path cannot
+  mutate or fall back for held Futures. Same-symbol Spot and other markets
+  remain outside this scope.
+- **Wired** requires one provider returning the independently approved issuer
+  and both exact held-only opening and cancellation sinks. No partial path is
+  registered. The standard executable currently has no such provider and
+  refuses this mode before database startup. In-process tests use an explicit
+  synthetic provider only to verify the exact common route registration.
+
+A production provider still needs the authenticated matcher-only private
+attestation resolver, approved issuer/consent and authoritative emergence of
+the current writer, exact wallet/position and exit scopes, Kafka receipt path,
+and recovery. The public backend does not open any new matcher transport,
+credential fallback or live transfer during this wiring. Do not set the held
+mode on a live market without the release cutover decision and verified
+existing-order reconciliation.

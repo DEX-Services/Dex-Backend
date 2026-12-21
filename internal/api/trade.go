@@ -28,6 +28,8 @@ type TradeServer struct {
 	StandardOpeningV2 *StandardFuturesV2OpeningGateway
 	// StandardCancelV2 is independently configured and remains nil in normal startup.
 	StandardCancelV2 *StandardFuturesV2CancelGateway
+	// Held V2 markets never run generic wallet reconciliation, even before a provider is ready.
+	standardV2Held map[string]bool
 
 	// acctLocks serializes reconcileOrderBalance + order submission per
 	// account. Without this, two orders from the same account placed close
@@ -361,6 +363,9 @@ var errAccountSlotBusy = errors.New("account order slot busy")
 // Balance-vs-Available incident), and a scheduled SIP/SWP order is no less
 // exposed to that drift than a manual one.
 func (s *TradeServer) submitOrderReconciled(ctx context.Context, accountID string, order engineclient.TradeOrder) (engineclient.OrderResponse, error) {
+	if s.holdsStandardV2(order.Symbol, order.Market) {
+		return engineclient.OrderResponse{}, errStandardV2GatewayHeld
+	}
 	// Hold this account's slot across reconcile-then-submit so a second
 	// order from the same account can't read Postgres mid-window and
 	// corrupt the engine mirror — see acctLocks' doc comment on TradeServer.
@@ -491,6 +496,9 @@ func reconcileDeltaExceedsSafetyCap(dbAmount, engineAmount, delta *big.Rat) bool
 }
 
 func (s *TradeServer) reconcileOrderBalance(ctx context.Context, accountID, symbol, market, side string) error {
+	if s.holdsStandardV2(symbol, market) {
+		return errStandardV2GatewayHeld
+	}
 	if s.Ledger == nil || s.Engine == nil {
 		return nil
 	}
@@ -673,6 +681,9 @@ func (s *TradeServer) AttachedOrder(w http.ResponseWriter, r *http.Request) {
 	var req attachedOrderRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if s.denyHeldAttachedOrder(w, r, &req.Parent, req.TakeProfit, req.StopLoss) {
 		return
 	}
 	if req.Parent.SpotQuoteBudget != nil ||
@@ -1024,6 +1035,10 @@ const (
 // answer there is an unknown outcome, so it is reported as pending and the
 // caller keeps the ID for a retry instead of treating it as a rejection.
 func (s *TradeServer) tradeErrorFor(w http.ResponseWriter, err error, protected bool) {
+	if errors.Is(err, errStandardV2GatewayHeld) {
+		writeErrorCode(w, http.StatusServiceUnavailable, "futures_v2_held", "this Futures contract is held pending V2 release verification")
+		return
+	}
 	var engineErr *engineclient.Error
 	if errors.As(err, &engineErr) {
 		status := engineErr.Status

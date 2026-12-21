@@ -126,13 +126,14 @@ func issuedOpeningMatches(in repo.StandardV2GatewayIssuedTicket, account, releas
 // before legacy reconcile+submit, which must not touch an owned V2 wallet.
 func (s *TradeServer) routeStandardFuturesV2Opening(w http.ResponseWriter, r *http.Request, account string, req tradeOrderRequest) bool {
 	g := s.StandardOpeningV2
-	held := g != nil && req.Market == "FUTURES" && g.symbols[req.Symbol]
+	held := s.holdsStandardV2(req.Symbol, req.Market)
+	configured := g != nil && req.Market == "FUTURES" && g.symbols[req.Symbol]
 	optIn := req.V2IntentID != "" || req.V2ConsentDigest != "" || len(r.Header.Values("X-BitDx-V2-Gateway-Proof")) != 0
-	if !held && !optIn {
+	if !held && !configured && !optIn {
 		return false
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	if !held {
+	if !configured {
 		writeErrorCode(w, http.StatusServiceUnavailable, "futures_v2_unavailable", "this approved Futures order route is unavailable")
 		return true
 	}
