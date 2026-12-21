@@ -31,7 +31,7 @@ guard AS (
            has_table_privilege(m.role_oid,c.oid,'DELETE,TRUNCATE,TRIGGER')))
    AND NOT EXISTS(SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
       WHERE n.nspname='bitdx_v2_authority' AND has_function_privilege(m.role_oid,p.oid,'EXECUTE'))
-  FROM me),false) AS allowed
+  FROM me m),false) AS allowed
 ),
 wallet_owner AS (SELECT oid,rolcanlogin FROM pg_roles WHERE rolname='bitdx_futures_v2_wallet_authority'),
 expected(role_name) AS (
