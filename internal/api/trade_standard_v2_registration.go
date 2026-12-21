@@ -15,11 +15,17 @@ type StandardFuturesV2GatewayRelease struct {
 	Version int `json:"version"`
 	// off: unchanged legacy behavior; held: no write or fallback for named
 	// markets; wired: requires independently verified complete dependencies.
-	Mode                string `json:"mode"`
-	ReleaseRef          string `json:"releaseRef,omitempty"`
-	ReleaseEpoch        int64  `json:"releaseEpoch,omitempty"`
-	SymbolsCSV          string `json:"symbols,omitempty"`
-	OperatorApprovalRef string `json:"operatorApprovalRef,omitempty"`
+	Mode                   string `json:"mode"`
+	ReleaseRef             string `json:"releaseRef,omitempty"`
+	ReleaseEpoch           int64  `json:"releaseEpoch,omitempty"`
+	SymbolsCSV             string `json:"symbols,omitempty"`
+	OperatorApprovalRef    string `json:"operatorApprovalRef,omitempty"`
+	LegacyGeneration       int64  `json:"legacyGeneration,omitempty"`
+	AllTenFenceSHA256      string `json:"allTenFenceSha256,omitempty"`
+	BI2XSymbol             string `json:"bi2xSymbol,omitempty"`
+	BI2XProviderKind       string `json:"bi2xProviderKind,omitempty"`
+	BI2XApprovalRef        string `json:"bi2xApprovalRef,omitempty"`
+	BI2XHeldEvidenceSHA256 string `json:"bi2xHeldEvidenceSha256,omitempty"`
 }
 
 type StandardFuturesV2GatewayBinding struct {
@@ -41,6 +47,12 @@ type StandardFuturesV2GatewayProvider interface {
 
 func (c StandardFuturesV2GatewayRelease) Validate() ([]string, error) {
 	reject := errors.New("invalid standard Futures V2 gateway release scope")
+	if c.Version == 2 {
+		return c.validateAllTenDenyOnly()
+	}
+	if !c.legacyFootprintOnly() {
+		return nil, reject
+	}
 	if c.Mode == "off" || c == (StandardFuturesV2GatewayRelease{}) {
 		if c.Mode == "off" && (c.Version != 1 || c.ReleaseRef != "" || c.ReleaseEpoch != 0 || c.SymbolsCSV != "" || c.OperatorApprovalRef != "") {
 			return nil, reject
@@ -75,7 +87,7 @@ func ConfigureStandardFuturesV2Gateway(ctx context.Context, s *TradeServer, c St
 	if e != nil {
 		return e
 	}
-	if s.standardV2Held != nil || s.StandardOpeningV2 != nil || s.StandardCancelV2 != nil {
+	if s.standardV2AllHeld || s.standardV2Held != nil || s.StandardOpeningV2 != nil || s.StandardCancelV2 != nil {
 		return errors.New("standard Futures V2 trade registration is immutable")
 	}
 	if len(symbols) == 0 {
@@ -84,6 +96,12 @@ func ConfigureStandardFuturesV2Gateway(ctx context.Context, s *TradeServer, c St
 	s.standardV2Held = make(map[string]bool, len(symbols))
 	for _, k := range symbols {
 		s.standardV2Held[k] = true
+	}
+	if c.Mode == StandardFuturesV2AllTenHoldMode {
+		s.standardV2AllHeld = true
+		// Stock and BI2X never share a provider. Neither can be bound by the
+		// all-ten fence format, even if passed a provider at this call site.
+		return nil
 	}
 	if c.Mode == "held" {
 		return nil
@@ -108,7 +126,7 @@ func ConfigureStandardFuturesV2Gateway(ctx context.Context, s *TradeServer, c St
 }
 
 func (s *TradeServer) holdsStandardV2(symbol, market string) bool {
-	return strings.EqualFold(strings.TrimSpace(market), "FUTURES") && s.standardV2Held[strings.ToUpper(strings.TrimSpace(symbol))]
+	return s.allFuturesV2Held(market) || (strings.EqualFold(strings.TrimSpace(market), "FUTURES") && s.standardV2Held[strings.ToUpper(strings.TrimSpace(symbol))])
 }
 
 func (s *TradeServer) denyHeldAttachedOrder(w http.ResponseWriter, r *http.Request, orders ...*tradeOrderRequest) bool {

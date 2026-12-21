@@ -70,6 +70,11 @@ func renderV2CancelFill(atoms int64) string {
 }
 
 func (s *TradeServer) routeStandardFuturesV2Cancel(w http.ResponseWriter, r *http.Request, account string, req tradeCancelRequest) bool {
+	if s.allFuturesV2Held(req.Market) {
+		w.Header().Set("Cache-Control", "no-store")
+		s.tradeErrorFor(w, errStandardV2GatewayHeld, false)
+		return true
+	}
 	g := s.StandardCancelV2
 	market := strings.ToUpper(strings.TrimSpace(req.Market))
 	symbol := strings.TrimSpace(req.Symbol)

@@ -125,6 +125,11 @@ func issuedOpeningMatches(in repo.StandardV2GatewayIssuedTicket, account, releas
 // contract or a caller explicitly requesting the V2 route. It is intentionally
 // before legacy reconcile+submit, which must not touch an owned V2 wallet.
 func (s *TradeServer) routeStandardFuturesV2Opening(w http.ResponseWriter, r *http.Request, account string, req tradeOrderRequest) bool {
+	if s.allFuturesV2Held(req.Market) {
+		w.Header().Set("Cache-Control", "no-store")
+		s.tradeErrorFor(w, errStandardV2GatewayHeld, false)
+		return true
+	}
 	g := s.StandardOpeningV2
 	held := s.holdsStandardV2(req.Symbol, req.Market)
 	configured := g != nil && req.Market == "FUTURES" && g.symbols[req.Symbol]

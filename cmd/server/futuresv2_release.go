@@ -67,7 +67,8 @@ func exactV2ReleaseKeys(raw []byte) bool {
 			return false
 		}
 		switch s {
-		case "version", "mode", "releaseRef", "releaseEpoch", "symbols", "operatorApprovalRef":
+		case "version", "mode", "releaseRef", "releaseEpoch", "symbols", "operatorApprovalRef",
+			"legacyGeneration", "allTenFenceSha256", "bi2xSymbol", "bi2xProviderKind", "bi2xApprovalRef", "bi2xHeldEvidenceSha256":
 		default:
 			return false
 		}

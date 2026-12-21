@@ -29,7 +29,8 @@ type TradeServer struct {
 	// StandardCancelV2 is independently configured and remains nil in normal startup.
 	StandardCancelV2 *StandardFuturesV2CancelGateway
 	// Held V2 markets never run generic wallet reconciliation, even before a provider is ready.
-	standardV2Held map[string]bool
+	standardV2Held    map[string]bool
+	standardV2AllHeld bool
 
 	// acctLocks serializes reconcileOrderBalance + order submission per
 	// account. Without this, two orders from the same account placed close

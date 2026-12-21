@@ -34,6 +34,12 @@ func (s *TradeServer) Amend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	market := strings.ToUpper(strings.TrimSpace(req.Market))
+	if s.allFuturesV2Held(market) {
+		w.Header().Set("Cache-Control", "no-store")
+		s.tradeErrorFor(w, errStandardV2GatewayHeld, false)
+		return
+	}
+
 	if market != "SPOT" {
 		writeError(w, http.StatusBadRequest, "only Spot limit orders support this edit")
 		return

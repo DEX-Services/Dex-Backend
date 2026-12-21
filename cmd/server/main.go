@@ -37,7 +37,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	v2Release, err := loadStandardV2GatewayRelease(os.Getenv("FUTURES_V2_GATEWAY_RELEASE_FILE"))
+	v2Release, err := loadStandardV2GatewayStartup(standardAllTenGatewayHoldRoot, 0, os.Getenv("FUTURES_V2_GATEWAY_RELEASE_FILE"))
 	if err != nil {
 		slog.Error("standard Futures V2 gateway release config rejected")
 		os.Exit(1)
