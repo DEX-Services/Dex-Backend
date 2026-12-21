@@ -180,6 +180,10 @@ if [ "${BITDX_BI2X_PARTIAL_CASH_PERMITS_NATIVE:-0}" = 1 ]; then
  [ "$(psql -Atc "$guard_fp_sql")" = "$before_guard_fp" ] || exit 2
  printf '%s\n' 'NATIVE_BI2X_4D_V1_CUSTODY_AND_POOL_GUARD_DEFINITIONS_IDENTICAL'
 fi
+if [ "${BITDX_BI2X_NATIVE_RESIDUAL_HEADS_NATIVE:-0}" = 1 ]; then
+ [ "${BITDX_BI2X_PARTIAL_CASH_PERMITS_NATIVE:-0}" = 1 ] || exit 2
+ psql -f internal/repo/sql/futures_v2_ordinary_native_residual_heads_v2.sql
+fi
 if [ "${BITDX_BI2X_HELD_PUBLICATION_NATIVE:-0}" = 1 ]; then
  [ "${BITDX_BI2X_HELD_CLOSE_NATIVE:-0}" = 1 ] || exit 2
  psql -f internal/repo/sql/futures_v2_ordinary_publication_journal_v1.sql
@@ -269,4 +273,9 @@ if [ "${BITDX_BI2X_RESIDUAL_LINEAGE_NATIVE:-0}" = 1 ]; then
 fi
 if [ "${BITDX_BI2X_PARTIAL_CASH_PERMITS_NATIVE:-0}" = 1 ]; then
  psql -f internal/repo/testdata/bi2x_partial_cash_permits_native.sql
+fi
+if [ "${BITDX_BI2X_NATIVE_RESIDUAL_HEADS_NATIVE:-0}" = 1 ]; then
+ psql -v cold_residual=false -f internal/repo/testdata/bi2x_native_residual_heads_fixture.sql
+ "$pg/pg_ctl" -D "$work/data" -l "$work/postgres.log" -m fast -w restart >/dev/null
+ psql -v cold_residual=true -f internal/repo/testdata/bi2x_native_residual_heads_fixture.sql
 fi

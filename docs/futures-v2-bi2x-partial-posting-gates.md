@@ -118,3 +118,57 @@ without omitting them or double-counting their old state. Integrate terminal
 re-close receipts and their verified native reader before opening any of
 the current hard guards. Do not add a permissive branch to the existing
 balance trigger independently.
+
+### Physical residual-head increment
+
+`futures_v2_ordinary_native_residual_heads_v2.sql` introduces an immutable
+opening anchor, a persisted per-lot head, and an append-only version history.
+A staged version-1 head leaves the old position as the only active
+position. The private activation path derives both successor steps from the
+canonical slice receipt, independent candidate binding and the exact
+e9dc8ac cash-intent postings **from the same transaction**. The old row is
+preserved for audit and is value-preservingly MVCC-bumped before activation,
+so a V1 writer holding an older serializable snapshot cannot delete it. A
+new guard refuses later changes to a retired original. A deferred native
+history check requires both the physical head and matching cash CAS seal.
+
+This defines a distinct immutable terminal re-close receipt format but
+intentionally refuses to insert it. No monetary writer, terminal payout,
+signed active recovery loader, or Kafka route was mounted. Staging and cold
+restart cannot be reported as positive activated CAS, payout or Kafka tests.
+
+### Exact remaining integration
+
+1. **Private wallet transaction.** Add the reviewed independently signed
+   candidate/checkpoint intake and one transaction binder that issues both
+   before/after cash postings from native receipts, invokes the physical
+   CAS and consumes each exact permit in the shared wallet trigger. Preserve
+   the original V1 and, when installed, Treasury permit branches. Replace
+   the BI2X pool's deferred legacy-only receipt sum only after the combined
+   invariant covers historical V1, V2 slice **and** separately typed terminal
+   receipts. At present the old pool trigger correctly blocks V2 cash.
+2. **Canonical collateral and terminal.** While staged, old v1 routes are
+   unchanged. Once activated, use the canonical selected-lot data for
+   wallet aggregate checks and block any unconverted writer for those
+   accounts/scope. At least the hold/release reader in
+   `ordinary_order_holds_v1.sql`, the opening-leg exposure and lock checks in
+   `ordinary_opening_fill_v1.sql`, and the native cancel collateral checks
+   in `ordinary_bi2x_held_cancel_v1.sql` still read the legacy relation.
+   Current V1 close proofs require version 1; add a distinct approved
+   terminal V2 cash/lot transition instead of forcing a residual into V1.
+3. **Signed recovery and Kafka.** Extend the canonical recovery snapshot
+   and pinned consumer so real active heads and typed terminal effects are
+   recovered from the shared physical ledger; current V1 snapshot/outbox
+   and held Kafka journal join only old position/close sources. Persist the
+   typed independent observer's receipt for actual committed effects, not a
+   direct ACK or a synthetic signature packet.
+4. **Actual Sydney success criterion.** Use disposable canonical opposing
+   1.0 lots at entry 80/100 with the already-certified zero closing-fee
+   lane. At 110, an exact 0.5 slice would realize +15/−5 and reduce only the
+   own demo pool 40→30, leaving 0.5 each with the exact retained locks.
+   After a cold restart and independent new consent, re-close exactly that
+   0.5; the expected pool is 20, both residual positions are absent, and
+   the native wallet and Kafka observer each record two distinct immutable
+   logical outcomes. Verify unchanged unrelated custody and no second
+   payout after identical lost-reply retries. These numbers are test
+   expectations, not observed partial payouts.
