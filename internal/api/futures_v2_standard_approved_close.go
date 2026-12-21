@@ -29,12 +29,35 @@ type StandardV2CloseActions struct {
 }
 
 func NewStandardV2OwnedCloseEndpoints(grants []StandardV2SettlementEndpointGrant, a StandardV2CloseActions) (http.Handler, error) {
-	if a.Prepare == nil || a.Execute == nil || a.Confirm == nil || len(grants) == 0 || len(grants) > 9 {
+	return newScopedV2OwnedCloseEndpoints(grants, a, closeEndpointPaths{StandardV2OwnedClosePreparePath, StandardV2OwnedCloseExecutePath, StandardV2OwnedCloseConfirmPath}, 9, standardV2SettlementContract.MatchString)
+}
+
+const (
+	BI2XHeldClosePreparePath = "/internal/v2/futures/bi2x/held/close/prepare"
+	BI2XHeldCloseExecutePath = "/internal/v2/futures/bi2x/held/close/execute"
+	BI2XHeldCloseConfirmPath = "/internal/v2/futures/bi2x/held/close/confirm"
+)
+
+type closeEndpointPaths struct{ prepare, execute, confirm string }
+
+// The standard services do not mount this singleton held-only scope. Callers
+// must supply the separate canonical BI2X prepare/execute/confirm authorities.
+func NewBI2XHeldOwnedCloseEndpoints(g StandardV2SettlementEndpointGrant, allowedHeld bool, a StandardV2CloseActions) (http.Handler, error) {
+	if !allowedHeld {
+		return nil, errors.New("held BI2X paired close is disabled")
+	}
+	return newScopedV2OwnedCloseEndpoints([]StandardV2SettlementEndpointGrant{g}, a,
+		closeEndpointPaths{BI2XHeldClosePreparePath, BI2XHeldCloseExecutePath, BI2XHeldCloseConfirmPath}, 1,
+		func(s string) bool { return s == repo.BI2XHeldSymbol })
+}
+
+func newScopedV2OwnedCloseEndpoints(grants []StandardV2SettlementEndpointGrant, a StandardV2CloseActions, paths closeEndpointPaths, max int, accept func(string) bool) (http.Handler, error) {
+	if a.Prepare == nil || a.Execute == nil || a.Confirm == nil || len(grants) == 0 || len(grants) > max {
 		return nil, errors.New("private paired-close authority needs exact approved scope and three distinct actions")
 	}
 	byContract := make(map[string]StandardV2SettlementEndpointGrant, len(grants))
 	for _, g := range grants {
-		if g.Contract == "BI2X-BI2XUSD" || !standardV2SettlementContract.MatchString(g.Contract) || !standardV2SettlementWriter.MatchString(g.Writer) ||
+		if !accept(g.Contract) || !standardV2SettlementWriter.MatchString(g.Writer) ||
 			!standardV2SettlementIdentity.MatchString(g.ReleaseRef) || g.ReleaseEpoch < 1 || !validSettlementClientURI(g.ClientURI) || byContract[g.Contract].Contract != "" {
 			return nil, errors.New("invalid or duplicate private paired-close contract scope")
 		}
@@ -44,7 +67,7 @@ func NewStandardV2OwnedCloseEndpoints(grants []StandardV2SettlementEndpointGrant
 		out.Header().Set("Cache-Control", "private, no-store")
 		out.Header().Set("X-Content-Type-Options", "nosniff")
 		path := r.URL.EscapedPath()
-		if (path != StandardV2OwnedClosePreparePath && path != StandardV2OwnedCloseExecutePath && path != StandardV2OwnedCloseConfirmPath) ||
+		if (path != paths.prepare && path != paths.execute && path != paths.confirm) ||
 			r.URL.RawQuery != "" || r.URL.ForceQuery {
 			http.NotFound(out, r)
 			return
@@ -87,7 +110,7 @@ func NewStandardV2OwnedCloseEndpoints(grants []StandardV2SettlementEndpointGrant
 		var confirm repo.StandardV2CloseConfirmRequest
 		if e == nil {
 			switch path {
-			case StandardV2OwnedClosePreparePath:
+			case paths.prepare:
 				var scope struct {
 					Pair struct{ Scope struct{ Symbol string } }
 				}
@@ -96,21 +119,21 @@ func NewStandardV2OwnedCloseEndpoints(grants []StandardV2SettlementEndpointGrant
 					e = json.Unmarshal(prepare.Approval, &scope)
 				}
 				symbol = scope.Pair.Scope.Symbol
-			case StandardV2OwnedCloseExecutePath:
+			case paths.execute:
 				e = json.Unmarshal(raw, &execute)
 				symbol = execute.Symbol
-			case StandardV2OwnedCloseConfirmPath:
+			case paths.confirm:
 				e = json.Unmarshal(raw, &confirm)
 				symbol = confirm.Symbol
 			}
 		}
 		var exact []byte
 		switch path {
-		case StandardV2OwnedClosePreparePath:
+		case paths.prepare:
 			exact, _ = json.Marshal(prepare)
-		case StandardV2OwnedCloseExecutePath:
+		case paths.execute:
 			exact, _ = json.Marshal(execute)
-		case StandardV2OwnedCloseConfirmPath:
+		case paths.confirm:
 			exact, _ = json.Marshal(confirm)
 		}
 		if e != nil || symbol == "" || !bytes.Equal(raw, exact) {
@@ -126,11 +149,11 @@ func NewStandardV2OwnedCloseEndpoints(grants []StandardV2SettlementEndpointGrant
 			OrderMode: "LIMIT_GTC", LeaseToken: lease, Generation: gen}
 		var got any
 		switch path {
-		case StandardV2OwnedClosePreparePath:
+		case paths.prepare:
 			got, e = a.Prepare(r.Context(), id, prepare)
-		case StandardV2OwnedCloseExecutePath:
+		case paths.execute:
 			got, e = a.Execute(r.Context(), id, execute)
-		case StandardV2OwnedCloseConfirmPath:
+		case paths.confirm:
 			got, e = a.Confirm(r.Context(), id, confirm)
 		}
 		switch {

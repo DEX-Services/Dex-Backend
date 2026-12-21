@@ -57,6 +57,33 @@ func runNativeBI2XHeldPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 	prepare, execute, confirm := newRole("prepare", cfg), newRole("execute", cfg), newRole("confirm", cfg)
 	const px = 11_000_000_000
 	const fullQty = 100_000_000
+	nativeHTTP := func(phase string, pins BI2XHeldClosePins, prep StandardV2ClosePrepareRequest, confirm StandardV2CloseConfirmRequest, command w.Command) {
+		t.Helper()
+		path := filepath.Join(work, "bi2x-shared-https-probe")
+		f, e := os.Lstat(path)
+		if e != nil || !f.Mode().IsRegular() || f.Mode().Perm() != 0700 {
+			t.Fatal("invalid owned private test executable")
+		}
+		raw, e := json.Marshal(struct {
+			Phase   string
+			ID      StandardV2WriteIdentity
+			Pins    BI2XHeldClosePins
+			Signer  []byte
+			Prepare StandardV2ClosePrepareRequest
+			Confirm StandardV2CloseConfirmRequest
+			Command w.Command
+		}{phase, id, pins, pub, prep, confirm, command})
+		if e != nil || os.WriteFile(filepath.Join(work, "bi2x-shared-close-evidence.json"), raw, 0600) != nil {
+			t.Fatal("can't stage private close fixture", e)
+		}
+		run := exec.CommandContext(ctx, path, "-test.run", "^TestNativeBI2XSharedHeldPrivateClose$", "-test.v")
+		if out, e := run.CombinedOutput(); e != nil {
+			t.Fatalf("actual BI2X held close private probe: %v %s", e, out)
+		} else {
+			t.Logf("%s", out)
+		}
+	}
+
 	stage := func(chk, tag, longLot, longAccount, shortLot, shortAccount string) (closeApproval, StandardV2ClosePrepareRequest, StandardV2CloseConfirmRequest) {
 		t.Helper()
 		now := time.Now()
@@ -139,22 +166,17 @@ func runNativeBI2XHeldPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 			t.Fatal("unsupported fee/market/cross close admitted", e)
 		}
 	}
-	prep, e := prepare.Prepare(ctx, id, in)
-	if e != nil || prep.EffectID != read.EffectID {
-		t.Fatal("approved BI2X close preparation absent", e)
-	}
-	if _, e := confirm.Confirm(ctx, id, read); !errors.Is(e, ErrStandardV2WriteConflict) {
-		t.Fatal("prepared unresolved case returned absent", e)
-	}
-	cmd := w.Command{Version: 2, Kind: "execute", Symbol: id.Symbol, EffectID: prep.EffectID, EvidenceID: prep.EvidenceID}
-	applied, e := execute.Execute(ctx, id, cmd)
-	if e != nil || applied.Receipt.Replayed || applied.Receipt.Status != "applied" {
-		t.Fatal("correct funded BI2X close failed", applied, e)
-	}
+	nativeHTTP("warm", cfg, in, read, w.Command{})
 	already, e := confirm.Confirm(ctx, id, read)
-	if e != nil || already.State != "committed" || already.TradeID != prep.TradeID || already.EvidenceID != prep.EvidenceID || already.ExecutedAt == "" {
-		t.Fatal("funded close receipt not immutable", already, e)
+	if e != nil || already.State != "committed" || already.EffectID != read.EffectID || already.ExecutedAt == "" {
+		t.Fatal("funded mTLS close receipt not immutable", already, e)
 	}
+	cmd := w.Command{Version: 2, Kind: "execute", Symbol: id.Symbol, EffectID: already.EffectID, EvidenceID: already.EvidenceID}
+	applied, e := execute.Execute(ctx, id, cmd)
+	if e != nil || !applied.Receipt.Replayed || applied.Receipt.Status != "applied" {
+		t.Fatal("correct funded BI2X close not exactly replayable", applied, e)
+	}
+
 	counts := func(want int) {
 		t.Helper()
 		var receipts, audit, outbox int
@@ -165,7 +187,7 @@ func runNativeBI2XHeldPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 		 (SELECT long_pnl_raw FROM bitdx_v2_authority.ordinary_paired_close_receipts_v1 WHERE effect_id=$2),
 		 (SELECT short_pnl_raw FROM bitdx_v2_authority.ordinary_paired_close_receipts_v1 WHERE effect_id=$2),
 		 (SELECT principal_raw FROM bitdx_v2_authority.ordinary_close_pools_v1 WHERE symbol=$1),
-		 (SELECT principal_raw FROM bitdx_v2_authority.ordinary_close_pools_v1 WHERE symbol='BTC-BI2XUSD')`, id.Symbol, prep.EffectID).
+		 (SELECT principal_raw FROM bitdx_v2_authority.ordinary_close_pools_v1 WHERE symbol='BTC-BI2XUSD')`, id.Symbol, already.EffectID).
 			Scan(&receipts, &audit, &outbox, &longPnl, &shortPnl, &bi2xPool, &btcPool)
 		if e != nil || receipts != want || audit != want || outbox != want || longPnl != 30_000_000 || shortPnl != -10_000_000 || bi2xPool != 20_000_000 || btcPool != 70_000_000 {
 			t.Fatal("same-contract close draw did not reconcile exactly", receipts, audit, outbox, longPnl, shortPnl, bi2xPool, btcPool, e)
@@ -181,6 +203,7 @@ func runNativeBI2XHeldPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 		t.Fatalf("cold BI2X close restart: %v %s", e, output)
 	}
 	admin.Reset()
+	nativeHTTP("cold", cfg, in, read, cmd)
 	cold, e := newRole("confirm", cfg).Confirm(ctx, id, read)
 	ret, f := newRole("execute", cfg).Execute(ctx, id, cmd)
 	applied.Receipt.Replayed = true
@@ -206,6 +229,10 @@ func runNativeBI2XHeldPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 		return snap
 	}
 	before := snapshot()
+	nativeHTTP("underfunded", cfg, unfunded, unfundedRead, w.Command{})
+	if snapshot() != before {
+		t.Fatal("unfunded native private endpoint changed any owned balance or closing lot")
+	}
 	poor, e := prepare.Prepare(ctx, id, unfunded)
 	if e != nil {
 		t.Fatal("legitimate second pair should stage exact authority before funding check", e)

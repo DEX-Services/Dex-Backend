@@ -132,3 +132,11 @@ native resolver/executor. The stock paths remain closed to BI2X. Private HTTP
 tests reach native SQL for the actual first refund and cold exact replay,
 then require a new independently signed sequence to restore the book without
 the cancelled remainder. These constructors do not mount themselves.
+
+The dedicated held paired-close transport exposes only
+`/internal/v2/futures/bi2x/held/close/{prepare,execute,confirm}` when an
+explicit private fixture and singleton BI2X grant mount its constructor.
+The canonical approval, trade candidate and result envelopes are unchanged.
+The native harness exercises the actual first funded commit, original cold
+receipt and refused underfunded case through verified mTLS, with wrong
+writer, stock path, and foreign market denied. No normal binary mounts it.
