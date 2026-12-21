@@ -8,13 +8,13 @@ SET LOCAL search_path=pg_catalog,bitdx_v2_authority,pg_temp;
 CREATE TABLE bitdx_v2_authority.ordinary_partial_preview_approvals_v2(
  effect_id text PRIMARY KEY CHECK(effect_id~'^partial-preview-[a-f0-9]{64}$'),
  release_ref text NOT NULL, release_epoch bigint NOT NULL CHECK(release_epoch>0),
- symbol text NOT NULL CHECK(symbol IN('BTC-BI2XUSD','BI2X-BI2XUSD')),
+ symbol text NOT NULL CHECK(symbol='BI2X-BI2XUSD'),
  writer_id text NOT NULL CHECK(writer_id<>''), generation bigint NOT NULL CHECK(generation>0),
  token_digest bytea NOT NULL CHECK(octet_length(token_digest)=32),
  checkpoint_ref text NOT NULL CHECK(checkpoint_ref<>''), checkpoint_seq bigint NOT NULL CHECK(checkpoint_seq>0),
  manifest_digest bytea NOT NULL CHECK(octet_length(manifest_digest)=32),
  snapshot_digest bytea NOT NULL CHECK(octet_length(snapshot_digest)=32),
- runtime_digest bytea CHECK(octet_length(runtime_digest)=32),
+ runtime_digest bytea NOT NULL CHECK(octet_length(runtime_digest)=32),
  fee_policy_ref text NOT NULL CHECK(fee_policy_ref<>''),
  scope_signer_digest bytea NOT NULL CHECK(octet_length(scope_signer_digest)=32),
  command_digest bytea NOT NULL UNIQUE CHECK(octet_length(command_digest)=32),
@@ -33,8 +33,7 @@ CREATE TABLE bitdx_v2_authority.ordinary_partial_preview_approvals_v2(
  CHECK(long_consent_ref<>short_consent_ref AND long_consent_digest<>short_consent_digest),
  CHECK(long_user_id<>short_user_id AND long_lot<>short_lot AND long_limit_raw<=price_raw AND price_raw<=short_limit_raw),
  CHECK(price_raw=CASE WHEN maker_side='LONG' THEN long_limit_raw ELSE short_limit_raw END),
- CHECK((symbol='BI2X-BI2XUSD')=(runtime_digest IS NOT NULL)),
- FOREIGN KEY(release_ref,release_epoch,symbol) REFERENCES bitdx_v2_authority.ordinary_hold_leases_v1
+ FOREIGN KEY(release_ref,release_epoch,symbol) REFERENCES bitdx_v2_authority.ordinary_hold_leases_v1(release_ref,release_epoch,symbol)
 );
 COMMENT ON TABLE bitdx_v2_authority.ordinary_partial_preview_approvals_v2 IS
  'Owner-only intake of separately verified signed consents and quote/runtime evidence; this migration includes no verifier for consent signatures, role grants or authority to execute.';
@@ -129,9 +128,8 @@ DECLARE
  now_at timestamptz;
 BEGIN
  IF current_setting('transaction_isolation')<>'serializable'
-  OR (book='BI2X-BI2XUSD' AND session_user<>'bitdx_futures_v2_bi2x_partial_previewer')
-  OR (book='BTC-BI2XUSD' AND session_user<>'bitdx_futures_v2_partial_previewer')
-  OR book IS NULL OR book NOT IN('BI2X-BI2XUSD','BTC-BI2XUSD') OR token IS NULL OR octet_length(token)<>32
+  OR session_user<>'bitdx_futures_v2_bi2x_partial_previewer'
+  OR book IS DISTINCT FROM 'BI2X-BI2XUSD' OR token IS NULL OR octet_length(token)<>32
   OR command IS NULL OR octet_length(command) NOT BETWEEN 1 AND 16384
  THEN RAISE EXCEPTION 'exact scoped partial preview required' USING ERRCODE='P8730'; END IF;
  -- Serialize on the existing exact lane without adding the new preview role
@@ -154,11 +152,13 @@ BEGIN
  IF NOT FOUND OR (cp.checkpoint_ref,cp.seq,sha256(cp.signed_manifest)) IS DISTINCT FROM
    (a.checkpoint_ref,a.checkpoint_seq,a.manifest_digest)
  THEN RAISE EXCEPTION 'partial preview checkpoint is not current' USING ERRCODE='P8730'; END IF;
- -- Approval intake must supply an independently verified snapshot digest.
- -- This also detects a signed checkpoint whose underlying custody has moved.
- IF sha256(convert_to(bitdx_v2_authority.build_ordinary_recovery_snapshot_v1(rel,ep,book),'UTF8'))<>a.snapshot_digest THEN
+ -- Approval intake must independently verify the stored signed manifest.
+ -- Require equality to the digest inside those exact bytes and to the
+ -- current ledger snapshot; the preview itself is not a signature issuer.
+ IF (convert_from(cp.signed_manifest,'UTF8')::jsonb->>'snapshotSHA256') IS DISTINCT FROM encode(a.snapshot_digest,'hex')
+ OR sha256(convert_to(bitdx_v2_authority.build_ordinary_recovery_snapshot_v1(rel,ep,book),'UTF8')) IS DISTINCT FROM a.snapshot_digest THEN
   RAISE EXCEPTION 'partial preview snapshot changed' USING ERRCODE='P8730'; END IF;
- IF book='BI2X-BI2XUSD' AND NOT EXISTS(
+ IF NOT EXISTS(
    SELECT 1 FROM bitdx_v2_authority.ordinary_bi2x_held_approvals_v1 h
    JOIN bitdx_v2_authority.ordinary_bi2x_held_close_policies_v1 z USING(release_ref,release_epoch,generation)
    JOIN bitdx_v2_authority.ordinary_close_allocation_proofs_v1 f USING(release_ref,release_epoch,symbol)
