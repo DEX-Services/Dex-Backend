@@ -169,6 +169,19 @@ SQL
  export DEX_BI2X_HELD_PUBLISHER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_held_publisher password=$pp sslmode=verify-full sslrootcert=$work/server.crt"
  export DEX_BI2X_HELD_IMPORTER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_held_importer password=$pi sslmode=verify-full sslrootcert=$work/server.crt"
 fi
+if [ "${BITDX_BI2X_HELD_ARCHIVE_NATIVE:-0}" = 1 ]; then
+ [ "${BITDX_BI2X_HELD_PUBLICATION_NATIVE:-0}" = 1 ] || exit 2
+ psql -f internal/repo/sql/futures_v2_ordinary_bi2x_held_publication_archive_v1.sql
+ op=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+ psql -v op="$op" <<'SQL'
+CREATE ROLE bitdx_futures_v2_bi2x_held_observer LOGIN PASSWORD :'op';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_bi2x_held_observer;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.read_bi2x_held_publication_archive_v1(
+ text,bigint,text,text,bigint,bytea,text,text,text,bigint,text,bytea,bytea,bytea)
+ TO bitdx_futures_v2_bi2x_held_observer;
+SQL
+ export DEX_BI2X_HELD_OBSERVER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_held_observer password=$op sslmode=verify-full sslrootcert=$work/server.crt"
+fi
 export BITDX_BI2X_SHARED_NATIVE=1
 export DEX_BI2X_SHARED_OWNER_DSN="host=$work port=$port dbname=$dbname user=bitdx_fixture_owner sslmode=disable"
 export DEX_BI2X_SHARED_WRITER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_held_writer password=$writerpass sslmode=verify-full sslrootcert=$work/server.crt"

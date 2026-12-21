@@ -6,11 +6,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -52,6 +54,13 @@ func TestNativeBI2XHeldPublicationPrivate(t *testing.T) {
 		Pins             repo.BI2XHeldPublicationPins
 		WitnessKey       []byte
 		Opening, Closing string
+		Archive          *struct {
+			Ref      string
+			Sequence int64
+			Digest   string
+			Signer   []byte
+		}
+		Runtime string
 	}
 	read("bi2x-publication-native.json", &f)
 	if len(f.WitnessKey) != ed25519.PrivateKeySize || !bytes.Equal(f.WitnessKey[32:], f.Pins.VerifierKey) || f.Pins.Symbol != repo.BI2XHeldSymbol {
@@ -111,6 +120,33 @@ func TestNativeBI2XHeldPublicationPrivate(t *testing.T) {
 	m := http.NewServeMux()
 	m.Handle(BI2XHeldPublicationPath, j)
 	m.Handle(BI2XHeldPublicationImportPath, r)
+	var archiveReader *repo.BI2XHeldArchiveReader
+	var archivePins repo.BI2XHeldArchivePins
+	var observerMaterial nativeSettlementInteropTLS
+	if f.Archive != nil {
+		archivePins = repo.BI2XHeldArchivePins{Publication: f.Pins, RuntimeDigest: f.Runtime, CheckpointSigner: f.Archive.Signer}
+		reader, err := repo.NewBI2XHeldArchiveReader(ctx, safeDSN("DEX_BI2X_HELD_OBSERVER_DSN", repo.BI2XHeldPublicationObserverRole), archivePins)
+		if err != nil || reader.Check(ctx) != nil {
+			t.Fatal("exact read-only observer SQL role unavailable", err)
+		}
+		t.Cleanup(reader.Close)
+		archiveReader = reader
+		om, op := cert("spiffe://fixture.local/bi2x-held-archive-observer")
+		observerMaterial = om
+		if _, err := NewBI2XHeldArchiveEndpoint(archivePins, pi, pi, wi, reader.Read); err == nil {
+			t.Fatal("publisher shared independent observer identity")
+		}
+		heldOff := archivePins
+		heldOff.Publication.HeldOnly = false
+		if _, err := NewBI2XHeldArchiveEndpoint(heldOff, op, pi, wi, reader.Read); err == nil {
+			t.Fatal("default-off archive observer mounted")
+		}
+		h, err := NewBI2XHeldArchiveEndpoint(archivePins, op, pi, wi, reader.Read)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Handle(BI2XHeldPublicationArchivePath, h)
+	}
 	server := func(tlsFixture nativeSettlementInteropTLS) (*httptest.Server, *http.Client) {
 		s := httptest.NewUnstartedServer(m)
 		s.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: tlsFixture.ca, Certificates: []tls.Certificate{tlsFixture.server}}
@@ -122,6 +158,11 @@ func TestNativeBI2XHeldPublicationPrivate(t *testing.T) {
 	}
 	ps, pc := server(pm)
 	ws, wc := server(wm)
+	var osrv *httptest.Server
+	var ocl *http.Client
+	if archiveReader != nil {
+		osrv, ocl = server(observerMaterial)
+	}
 	send := func(s *httptest.Server, c *http.Client, path string, req any, token string, want int, out any) {
 		t.Helper()
 		payload, _ := json.Marshal(req)
@@ -147,9 +188,78 @@ func TestNativeBI2XHeldPublicationPrivate(t *testing.T) {
 			t.Fatal("invalid native publication reply")
 		}
 	}
+	type Proof struct {
+		Signed   repo.BI2XHeldSignedDestinationEvidence
+		Ack      repo.StandardV2PublicationRequest
+		EventHex string
+	}
+	var proofs []Proof
+	exactArchive := func(v repo.BI2XHeldDestinationEvidence) repo.BI2XHeldArchiveRequest {
+		return repo.BI2XHeldArchiveRequest{Symbol: v.Stream.Symbol, ReleaseRef: v.Stream.ReleaseRef, ReleaseEpoch: v.Stream.ReleaseEpoch,
+			CheckpointRef: f.Archive.Ref, CheckpointSequence: f.Archive.Sequence, SnapshotDigest: f.Archive.Digest,
+			Destination: v.Destination, ClusterID: v.Location.ClusterID, Topic: v.Location.Topic, DispatchNo: v.DispatchNo, EffectID: v.EffectID, EventDigest: v.EventDigest}
+	}
+	checkArchive := func(v repo.BI2XHeldDestinationEvidence, eventHex string) {
+		t.Helper()
+		if archiveReader == nil {
+			return
+		}
+		lookup := exactArchive(v)
+		var got repo.BI2XHeldArchiveReply
+		send(osrv, ocl, BI2XHeldPublicationArchivePath, lookup, "", 200, &got)
+		if got != (repo.BI2XHeldArchiveReply{DispatchNo: v.DispatchNo, EffectID: v.EffectID, EventDigest: v.EventDigest, EventHex: eventHex}) {
+			t.Fatal("observer did not receive exact canonical committed event bytes")
+		}
+		if f.Phase != "warm" {
+			return
+		}
+		send(ps, pc, BI2XHeldPublicationArchivePath, lookup, "", 401, nil)
+		send(ws, wc, BI2XHeldPublicationArchivePath, lookup, "", 401, nil)
+		send(osrv, ocl, BI2XHeldPublicationArchivePath, lookup, f.Token, 401, nil)
+		wrong := lookup
+		wrong.Symbol = "BTC-BI2XUSD"
+		send(osrv, ocl, BI2XHeldPublicationArchivePath, wrong, "", 403, nil)
+		wrong = lookup
+		wrong.Topic = "bitdx-v2-execution-bi2x-not-approved"
+		send(osrv, ocl, BI2XHeldPublicationArchivePath, wrong, "", 403, nil)
+		wrong = lookup
+		wrong.CheckpointRef = "fixture-bi2x-preclose-checkpoint"
+		wrong.CheckpointSequence--
+		send(osrv, ocl, BI2XHeldPublicationArchivePath, wrong, "", 409, nil)
+		wrong = lookup
+		wrong.SnapshotDigest = strings.Repeat("f", 64)
+		send(osrv, ocl, BI2XHeldPublicationArchivePath, wrong, "", 409, nil)
+		wrong = lookup
+		wrong.DispatchNo++
+		send(osrv, ocl, BI2XHeldPublicationArchivePath, wrong, "", 409, nil)
+		wrong = lookup
+		wrong.EventDigest = strings.Repeat("f", 64)
+		send(osrv, ocl, BI2XHeldPublicationArchivePath, wrong, "", 409, nil)
+		pub, _, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pins := archivePins
+		pins.CheckpointSigner = pub
+		unpinned, err := repo.NewBI2XHeldArchiveReader(ctx, safeDSN("DEX_BI2X_HELD_OBSERVER_DSN", repo.BI2XHeldPublicationObserverRole), pins)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unpinned.Close()
+		if _, err := unpinned.Read(ctx, lookup); !errors.Is(err, repo.ErrStandardV2WriteConflict) {
+			t.Fatal("wrong checkpoint key did not fail closed", err)
+		}
+	}
 	get := repo.StandardV2PublicationRequest{Operation: "read", Symbol: f.Pins.Symbol}
 	if f.Phase == "revoked" {
 		send(ps, pc, BI2XHeldPublicationPath, get, f.Token, 409, nil)
+		if archiveReader != nil {
+			read("bi2x-publication-fixture-replay.json", &proofs)
+			if len(proofs) != 2 {
+				t.Fatal("missing synthetic revoked archive reference")
+			}
+			send(osrv, ocl, BI2XHeldPublicationArchivePath, exactArchive(proofs[0].Signed.Evidence), "", 409, nil)
+		}
 		return
 	}
 	send(ps, pc, StandardFuturesV2PublicationPath, get, f.Token, 404, nil)
@@ -162,11 +272,6 @@ func TestNativeBI2XHeldPublicationPrivate(t *testing.T) {
 		raw, _ := json.Marshal(v)
 		return repo.BI2XHeldSignedDestinationEvidence{Evidence: v, Signature: ed25519.Sign(f.WitnessKey, append([]byte("BITDX_FUTURES_V2_KAFKA_DESTINATION_RECEIPT_V1\n"), raw...))}
 	}
-	type Proof struct {
-		Signed repo.BI2XHeldSignedDestinationEvidence
-		Ack    repo.StandardV2PublicationRequest
-	}
-	var proofs []Proof
 	for i, want := range []string{f.Opening, f.Closing} {
 		if f.Phase == "cold" {
 			break
@@ -185,6 +290,7 @@ func TestNativeBI2XHeldPublicationPrivate(t *testing.T) {
 		ev := repo.BI2XHeldDestinationEvidence{Version: 1, Stream: repo.BI2XHeldPublicationStream{Symbol: f.Pins.Symbol, ReleaseRef: f.Pins.ReleaseRef, ReleaseEpoch: f.Pins.ReleaseEpoch},
 			EffectID: want, Destination: f.Pins.Destination, EventDigest: got.EventDigest, DispatchNo: no, Verifier: f.Pins.Verifier,
 			Location: repo.BI2XHeldBrokerLocation{ClusterID: f.Pins.ClusterID, Topic: f.Pins.Topic, Partition: 0, Offset: no + 100}}
+		checkArchive(ev, got.EventHex)
 		signed := sig(ev)
 		pending := repo.StandardV2PublicationRequest{Operation: "ack", Symbol: f.Pins.Symbol, DispatchNo: no, EffectID: want,
 			EventDigest: got.EventDigest, DestinationReceiptRef: "kafka-receipt-not-witnessed", AttestationDigest: strings.Repeat("a", 64)}
@@ -216,7 +322,7 @@ func TestNativeBI2XHeldPublicationPrivate(t *testing.T) {
 		if sealed.Replayed == nil || *sealed.Replayed || sealed.DispatchNo != no {
 			t.Fatal("first acknowledgement must advance exactly once")
 		}
-		proofs = append(proofs, Proof{signed, pending})
+		proofs = append(proofs, Proof{signed, pending, got.EventHex})
 	}
 	if f.Phase == "warm" {
 		raw, _ := json.Marshal(proofs)
@@ -232,6 +338,7 @@ func TestNativeBI2XHeldPublicationPrivate(t *testing.T) {
 			t.Fatal("missing original two synthetic receipts")
 		}
 		for i, p := range proofs {
+			checkArchive(p.Signed.Evidence, p.EventHex)
 			var got repo.BI2XHeldPublicationAttestation
 			send(ws, wc, BI2XHeldPublicationImportPath, p.Signed, "", 200, &got)
 			if got.DestinationReceiptRef != p.Ack.DestinationReceiptRef || got.AttestationDigest != p.Ack.AttestationDigest {
@@ -250,4 +357,7 @@ func TestNativeBI2XHeldPublicationPrivate(t *testing.T) {
 		t.Fatal("published stream did not stop at contiguous cursor")
 	}
 	t.Log("private publisher and independently pinned witness held BI2X native publication boundary passed")
+	if archiveReader != nil {
+		t.Log("independent BI2X archive answered only exact immutable opening and closing under latest signed checkpoint; stale, cross-role and wrong event denial passed")
+	}
 }

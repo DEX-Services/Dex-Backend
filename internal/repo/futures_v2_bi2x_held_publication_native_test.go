@@ -18,7 +18,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-func runNativeBI2XHeldPublication(t *testing.T, ctx context.Context, db *pgxpool.Pool, id StandardV2WriteIdentity, runtime, opening, work string) {
+type nativeBI2XArchiveCheckpoint struct {
+	Ref      string
+	Sequence int64
+	Digest   string
+	Signer   []byte
+}
+
+func runNativeBI2XHeldPublication(t *testing.T, ctx context.Context, db *pgxpool.Pool, id StandardV2WriteIdentity, runtime, opening, work string, checkpoint *nativeBI2XArchiveCheckpoint) {
 	t.Helper()
 	const token = "fixture-bi2x-publication-token-long-enough"
 	const grant int64 = 7
@@ -71,6 +78,19 @@ func runNativeBI2XHeldPublication(t *testing.T, ctx context.Context, db *pgxpool
 			t.Fatal("role inherited another boundary", item.role)
 		}
 	}
+	if checkpoint != nil {
+		for _, item := range []struct{ role, fn string }{
+			{BI2XHeldPublicationObserverRole, bi2xHeldPublicationImportProc}, {BI2XHeldPublicationObserverRole, bi2xHeldPublicationProc},
+			{BI2XHeldPublicationRole, bi2xHeldPublicationArchiveProc}, {BI2XHeldPublicationImporterRole, bi2xHeldPublicationArchiveProc},
+			{bi2xHeldWriterRole, bi2xHeldPublicationArchiveProc}, {StandardV2RecoveryRole, bi2xHeldPublicationArchiveProc},
+			{BI2XHeldPublicationObserverRole, BI2XHeldReadProcedure},
+		} {
+			var allowed bool
+			if db.QueryRow(ctx, `SELECT has_function_privilege($1,$2,'EXECUTE')`, item.role, item.fn).Scan(&allowed) != nil || allowed {
+				t.Fatal("observer overlaps another authority", item.role)
+			}
+		}
+	}
 	stage := func(symbol, effect string, h []byte, want int64, deny string) {
 		t.Helper()
 		tx, e := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
@@ -101,10 +121,12 @@ func runNativeBI2XHeldPublication(t *testing.T, ctx context.Context, db *pgxpool
 		Pins             BI2XHeldPublicationPins
 		WitnessKey       []byte
 		Opening, Closing string
+		Archive          *nativeBI2XArchiveCheckpoint
+		Runtime          string
 	}
 	run := func(phase string) {
 		t.Helper()
-		raw, _ := json.Marshal(Input{phase, token, grant, g, key, opening, closeEffect})
+		raw, _ := json.Marshal(Input{phase, token, grant, g, key, opening, closeEffect, checkpoint, runtime})
 		if os.WriteFile(filepath.Join(work, "bi2x-publication-native.json"), raw, 0600) != nil {
 			t.Fatal("could not save native witness fixture")
 		}

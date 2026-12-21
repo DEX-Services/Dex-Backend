@@ -448,6 +448,14 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 				if os.Getenv("BITDX_BI2X_HELD_CLOSE_MATCHER_PROBE") != "" {
 					runPrivateRecovery("postclose", req, recovered.Snapshot)
 				}
+				if os.Getenv("BITDX_BI2X_HELD_ARCHIVE_NATIVE") == "1" {
+					digest := sha256.Sum256(recovered.Snapshot)
+					runNativeBI2XHeldPublication(t, ctx, admin, id, pins.RuntimeDigest, p.EffectID, work, &nativeBI2XArchiveCheckpoint{
+						Ref: afterClose, Sequence: 5, Digest: hex.EncodeToString(digest[:]), Signer: pub,
+					})
+					writer.Reset()
+					fresh = reader(pins)
+				}
 			}, afterClose)
 		// The unfunded prepared close is unresolved; do not mint an empty
 		// snapshot or reopen trading to make a positive check.
@@ -455,8 +463,8 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 			t.Fatal("unfunded prepared close did not halt recovery", e)
 		}
 	}
-	if os.Getenv("BITDX_BI2X_HELD_PUBLICATION_NATIVE") == "1" {
-		runNativeBI2XHeldPublication(t, ctx, admin, id, pins.RuntimeDigest, p.EffectID, work)
+	if os.Getenv("BITDX_BI2X_HELD_PUBLICATION_NATIVE") == "1" && os.Getenv("BITDX_BI2X_HELD_ARCHIVE_NATIVE") != "1" {
+		runNativeBI2XHeldPublication(t, ctx, admin, id, pins.RuntimeDigest, p.EffectID, work, nil)
 		// The publication rehearsal performs another real cold restart.
 		writer.Reset()
 		fresh = reader(pins)
