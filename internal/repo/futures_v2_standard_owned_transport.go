@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	w "github.com/dex/dex-backend/internal/futuresv2wire"
@@ -21,14 +22,16 @@ const (
 )
 
 type StandardV2OwnedRequest struct {
-	Operation  string `json:"operation"`
-	Symbol     string `json:"symbol"`
-	ApprovalID string `json:"approvalId,omitempty"`
-	OrderID    string `json:"orderId,omitempty"`
-	Account    string `json:"account,omitempty"`
-	ClientID   string `json:"clientId,omitempty"`
-	Version    int64  `json:"version,omitempty"`
-	Payload    []byte `json:"payload,omitempty"`
+	Operation     string `json:"operation"`
+	Symbol        string `json:"symbol"`
+	ApprovalID    string `json:"approvalId,omitempty"`
+	OrderID       string `json:"orderId,omitempty"`
+	Account       string `json:"account,omitempty"`
+	ClientID      string `json:"clientId,omitempty"`
+	Version       int64  `json:"version,omitempty"`
+	Payload       []byte `json:"payload,omitempty"`
+	CheckpointRef string `json:"checkpointRef,omitempty"`
+	EffectID      string `json:"effectId,omitempty"`
 }
 type StandardV2OwnedPreparation struct {
 	EffectID        string `json:"effectId"`
@@ -45,12 +48,22 @@ type StandardV2OwnedReceipt struct {
 	WriterEpoch   int64  `json:"writerEpoch"`
 }
 
+type StandardV2OwnedOpeningConfirmation struct {
+	CheckpointRef    string `json:"checkpointRef"`
+	EffectID         string `json:"effectId"`
+	EvidenceID       string `json:"evidenceId"`
+	CandidateDigest  string `json:"candidateDigest"`
+	TradeID          string `json:"tradeId"`
+	WriterGeneration int64  `json:"writerGeneration"`
+}
+
 type StandardV2OwnedReply struct {
-	Receipt     *StandardV2OwnedReceipt     `json:"receipt,omitempty"`
-	Outcome     string                      `json:"outcome,omitempty"`
-	OrderID     string                      `json:"orderId,omitempty"`
-	Version     int64                       `json:"version,omitempty"`
-	Preparation *StandardV2OwnedPreparation `json:"preparation,omitempty"`
+	OpeningConfirmation *StandardV2OwnedOpeningConfirmation `json:"openingConfirmation,omitempty"`
+	Receipt             *StandardV2OwnedReceipt             `json:"receipt,omitempty"`
+	Outcome             string                              `json:"outcome,omitempty"`
+	OrderID             string                              `json:"orderId,omitempty"`
+	Version             int64                               `json:"version,omitempty"`
+	Preparation         *StandardV2OwnedPreparation         `json:"preparation,omitempty"`
 }
 
 type ownedTransportScope struct {
@@ -116,6 +129,9 @@ func (s *StandardV2OwnedAuthorityClient) Dispatch(ctx context.Context, id Standa
 		id.Generation < 1 || id.OrderMode != "LIMIT_GTC" || !standardV2WriterID.MatchString(id.WriterID) || !standardV2WriterLeaseToken.MatchString(id.LeaseToken) {
 		return out, ErrStandardV2WriteInvalid
 	}
+	if in.Operation != "confirmOpening" && (in.CheckpointRef != "" || in.EffectID != "") {
+		return out, ErrStandardV2WriteInvalid
+	}
 	var approval, account, client, order any
 	var version any
 	var payload, gateHash []byte
@@ -150,6 +166,12 @@ func (s *StandardV2OwnedAuthorityClient) Dispatch(ctx context.Context, id Standa
 		}
 		payload = in.Payload
 		candidateHash = sha256.Sum256(payload)
+	case "confirmOpening":
+		if in.ApprovalID != "" || in.Account != "" || in.ClientID != "" || in.OrderID != "" || in.Version != 0 || gate != "" ||
+			len(in.Payload) != 0 || !recoveryID.MatchString(in.CheckpointRef) || !strings.HasPrefix(in.EffectID, "book-") || !recoveryHex(strings.TrimPrefix(in.EffectID, "book-")) {
+			return out, ErrStandardV2WriteInvalid
+		}
+		client, order = in.CheckpointRef, in.EffectID
 	default:
 		return out, ErrStandardV2WriteInvalid
 	}
@@ -181,6 +203,9 @@ func (s *StandardV2OwnedAuthorityClient) Dispatch(ctx context.Context, id Standa
 	if len(raw) == 0 || len(raw) > 16384 || !decodeCanonicalRecovery(raw, &out) {
 		return StandardV2OwnedReply{}, ErrStandardV2WriteUnavailable
 	}
+	if in.Operation != "confirmOpening" && out.OpeningConfirmation != nil {
+		return StandardV2OwnedReply{}, ErrStandardV2WriteUnavailable
+	}
 	ok := false
 	switch in.Operation {
 	case "admit":
@@ -207,6 +232,11 @@ func (s *StandardV2OwnedAuthorityClient) Dispatch(ctx context.Context, id Standa
 			p.CandidateDigest == hex.EncodeToString(candidateHash[:]) && p.EvidenceID == "own-fill-"+p.CandidateDigest &&
 			p.EffectID == "book-"+hex.EncodeToString(effect[:])
 
+	case "confirmOpening":
+		p := out.OpeningConfirmation
+		ok = p != nil && out.Receipt == nil && out.Outcome == "" && out.OrderID == "" && out.Version == 0 && out.Preparation == nil &&
+			p.CheckpointRef == in.CheckpointRef && p.EffectID == in.EffectID && p.WriterGeneration == id.Generation &&
+			recoveryID.MatchString(p.TradeID) && recoveryHex(p.CandidateDigest) && p.EvidenceID == "own-fill-"+p.CandidateDigest
 	}
 	if !ok || tx.Commit(ctx) != nil {
 		return StandardV2OwnedReply{}, ErrStandardV2WriteUnavailable

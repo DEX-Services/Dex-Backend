@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -228,6 +229,10 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	// The role-guarded proof route did not execute the fill. Exercise the
 	// existing canonical wallet as the fixture's independent effect owner.
 	ownedOpening := os.Getenv("BITDX_NATIVE_OWNED_OPENING_SETTLEMENT") == "1"
+	confirm := repo.StandardV2OwnedRequest{Operation: "confirmOpening", Symbol: symbol, CheckpointRef: m.Scope.Checkpoint, EffectID: p.EffectID}
+	if ownedOpening {
+		use(srv, client, confirm, "", gen, nil, 409)
+	}
 	var openingCmd w.Command
 	var openingInitial StandardV2SettlementEndpointResult
 	if ownedOpening && os.Getenv("BITDX_NATIVE_OWNED_MATCHER_PROBE") != "" {
@@ -335,6 +340,50 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	if got := use(srv, client, seal(taker, 2), "", gen, nil, 200); got.Outcome != "FILLED" {
 		t.Fatal("taker seal not canonical")
 	}
+	if ownedOpening {
+		result := use(srv, client, confirm, "", gen, nil, 200).OpeningConfirmation
+		if result == nil || result.WriterGeneration != gen || result.EvidenceID != p.EvidenceID ||
+			result.CandidateDigest != p.CandidateDigest || result.TradeID != "native-owned-http-trade" {
+			t.Fatal("exact canonical effect confirmation mismatch", result)
+		}
+		wrong := confirm
+		wrong.CheckpointRef = "unapproved-checkpoint"
+		use(srv, client, wrong, "", gen, nil, 409)
+		wrong = confirm
+		wrong.EffectID = "book-" + strings.Repeat("a", 64)
+		use(srv, client, wrong, "", gen, nil, 409)
+		wrong = confirm
+		wrong.EffectID = "close-" + strings.Repeat("a", 64)
+		use(srv, client, wrong, "", gen, nil, 400)
+		use(other, otherClient, confirm, "", gen, nil, 403)
+		use(srv, client, confirm, "", gen-1, nil, 409)
+		use(srv, client, confirm, tkt(maker.ApprovalID), gen, nil, 400)
+		if os.Getenv("BITDX_NATIVE_OWNED_MATCHER_PROBE") == "" {
+			pg := os.Getenv("BITDX_LAB_PG_BIN")
+			if pg == "" {
+				pg = "/Library/PostgreSQL/18/bin"
+			}
+			restart := exec.CommandContext(ctx, filepath.Join(pg, "pg_ctl"), "-D", filepath.Join(root, "data"), "-l", filepath.Join(root, "postgres.log"), "-m", "fast", "-w", "restart")
+			if raw, e := restart.CombinedOutput(); e != nil {
+				t.Fatalf("disposable opening confirmation restart failed: %v %s", e, raw)
+			}
+			admin.Reset()
+			old := authority
+			current, e := repo.NewStandardV2OwnedAuthorityClient(ctx, dsn, repo.StandardV2WriteScope{ReleaseRef: release, Epoch: ep, SymbolsCSV: symbol})
+			if e != nil {
+				t.Fatal(e)
+			}
+			authority = current
+			defer current.Close()
+			srv, client = server(uri)
+			old.Close()
+			cold := use(srv, client, confirm, "", gen, nil, 200).OpeningConfirmation
+			if cold == nil || *cold != *result {
+				t.Fatal("cold opening confirmation changed immutable receipt", cold)
+			}
+		}
+		t.Log("native exact owned opening confirmation requires current wallet writer, canonical audited receipt and committed outbox")
+	}
 	nextLease := sha256.Sum256([]byte(nextToken))
 	if _, e = admin.Exec(ctx, `UPDATE bitdx_v2_authority.ordinary_hold_leases_v1 SET generation=$2,token_digest=$3 WHERE symbol=$1`, symbol, gen+1, nextLease[:]); e != nil {
 		t.Fatal(e)
@@ -352,6 +401,8 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	restarted, restartedClient := server(uri)
 	originalAuthority.Close()
 	if ownedOpening {
+		use(restarted, restartedClient, confirm, "", gen, nil, 409)
+		use(restarted, restartedClient, confirm, "", gen+1, nil, 409)
 		got := nativeGatewayFixtureExecute(t, ctx, restartedClient, restarted.URL, writer, nextToken, gen+1, openingCmd)
 		if !got.Replayed || got.WriterEpoch != openingInitial.WriterEpoch || got.CommandDigest != openingInitial.CommandDigest {
 			t.Fatal("successor did not recover original opening receipt", got)

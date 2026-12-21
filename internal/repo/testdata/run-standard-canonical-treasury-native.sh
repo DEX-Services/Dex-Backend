@@ -153,6 +153,7 @@ SQL
  if [ "${BITDX_NATIVE_OWNED_OPENING_SETTLEMENT:-0}" = 1 ]; then
   [ "${BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF:-0}" = 1 ] || exit 2
   psql -f internal/repo/sql/futures_v2_ordinary_opening_settlement_binding_v1.sql
+  psql -f internal/repo/sql/futures_v2_ordinary_owned_opening_confirmation_v1.sql
   openingpass=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
   psql -v openingpass="$openingpass" <<'SQL'
 CREATE ROLE bitdx_futures_v2_opening_caller LOGIN PASSWORD :'openingpass';

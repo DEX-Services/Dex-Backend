@@ -352,3 +352,18 @@ effect returns the same dispatch, and recorded acknowledgements replay without
 moving the cursor again. Staging is not delivery. This SQL does not install an
 independent verifier or production Kafka access, and the isolated recipient
 fixture does not count as production evidence.
+
+### Exact committed opening confirmation
+
+After the original owned transport and canonical opening settlement binding,
+`futures_v2_ordinary_owned_opening_confirmation_v1.sql` adds the exact
+`confirmOpening` operation to the existing private owned authority. No separate
+caller or privileges are added. The existing verified writer mTLS and lease
+headers remain mandatory. Supply only `symbol`, `checkpointRef`, and `effectId`
+with that operation. This invokes a non-mutating query under the existing
+serializable writer fence. The latest scoped checkpoint must match, and the
+opening preparation, proof, immutable wallet receipt, settlement audit and
+durable wallet outbox must agree. Absence, merely prepared status, a different
+writer generation and other mismatch fail closed, not as permission to rematch.
+A successor relies on independently verified signed recovery instead. This
+confirms committed wallet outbox lineage, not an external Kafka acknowledgement.
