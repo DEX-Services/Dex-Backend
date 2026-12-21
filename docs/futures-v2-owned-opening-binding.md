@@ -215,3 +215,28 @@ mTLS identity, altered order terms, wrong writer lease and over-broad SQL
 grants fail. Later terminal consent revocation fails under the still-current
 writer. This is opening proof only, not cancellation or reduce-only proof,
 normal backend routing, production startup evidence or deployment.
+
+### Pinned private held-matcher opening client
+
+The standard opening adapter now has a concrete outbound client for the
+matching engine's private POST /internal/v2/futures/held/order, not its
+legacy /order endpoint. It accepts one explicitly pinned private numeric
+address, a reviewed CA, server name and matcher URI/public-key fingerprint,
+and a separately pinned gateway client certificate. It requires TLS 1.3,
+has no proxy or redirect handling, and never sends a legacy service secret.
+The only order proof header carries the existing exact independently issued
+opaque ticket. The client rechecks canonical order/approval binding on the
+backend and exact pinned release, scope and deterministic order ID, quantities
+and unique trade IDs on the confirmed sealed response. A route failure or an
+inconsistent/unknown result must be reconciled against the original client
+ID, never submitted to V1.
+
+A real TLS test enters through the normal authenticated /trade/order handler
+and crosses the concrete private client to a controlled synthetic matcher
+peer. Invalid URI/fingerprint, a nonprivate address, redirects, changed order
+and incoherent output are denied; the browser does not see the ticket.
+The matcher workstream separately verifies the genuine held matcher handler,
+read-only wallet proof resolution, exact canonical wallet and publication
+integration. The standard backend provider remains uninstalled: opening
+transport alone does not authorize normal startup, close/cancel, funds or
+production cutover.
