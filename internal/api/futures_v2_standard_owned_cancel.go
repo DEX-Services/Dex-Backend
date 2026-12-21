@@ -23,21 +23,44 @@ type StandardOwnedCancelApply func(context.Context, repo.StandardV2WriteIdentity
 // NewStandardV2OwnedCancelEndpoint is for the explicitly configured private mTLS
 // listener only. It cannot issue, change or use custody authority.
 func NewStandardV2OwnedCancelEndpoint(grants []StandardV2SettlementEndpointGrant, execute bool, apply StandardOwnedCancelApply) (http.Handler, error) {
-	if apply == nil || len(grants) == 0 || len(grants) > 9 {
+	path := StandardFuturesV2OwnedCancelResolvePath
+	if execute {
+		path = StandardFuturesV2OwnedCancelExecutePath
+	}
+	return newScopedV2OwnedCancelEndpoint(grants, path, 9, standardV2SettlementContract.MatchString, apply)
+}
+
+const (
+	BI2XHeldOwnedCancelResolvePath = "/internal/v2/futures/bi2x/held/cancel/resolve"
+	BI2XHeldOwnedCancelExecutePath = "/internal/v2/futures/bi2x/held/cancel/execute"
+)
+
+// This explicitly held singleton is not mounted by normal startup. Its
+// authority must be the distinct BI2X resolver/executor, not a legacy writer.
+func NewBI2XHeldOwnedCancelEndpoint(g StandardV2SettlementEndpointGrant, allowedHeld, execute bool, apply StandardOwnedCancelApply) (http.Handler, error) {
+	if !allowedHeld {
+		return nil, errors.New("held BI2X cancellation is disabled")
+	}
+	path := BI2XHeldOwnedCancelResolvePath
+	if execute {
+		path = BI2XHeldOwnedCancelExecutePath
+	}
+	return newScopedV2OwnedCancelEndpoint([]StandardV2SettlementEndpointGrant{g}, path, 1,
+		func(s string) bool { return s == repo.BI2XHeldSymbol }, apply)
+}
+
+func newScopedV2OwnedCancelEndpoint(grants []StandardV2SettlementEndpointGrant, path string, max int, accept func(string) bool, apply StandardOwnedCancelApply) (http.Handler, error) {
+	if apply == nil || len(grants) == 0 || len(grants) > max {
 		return nil, errors.New("private Futures V2 owned cancellation needs exact scopes")
 	}
 	byContract := make(map[string]StandardV2SettlementEndpointGrant, len(grants))
 	for _, g := range grants {
-		if !standardV2SettlementContract.MatchString(g.Contract) || !standardV2SettlementWriter.MatchString(g.Writer) ||
+		if !accept(g.Contract) || !standardV2SettlementWriter.MatchString(g.Writer) ||
 			!standardV2SettlementIdentity.MatchString(g.ReleaseRef) || g.ReleaseEpoch < 1 || !validSettlementClientURI(g.ClientURI) ||
 			byContract[g.Contract].Contract != "" {
 			return nil, errors.New("invalid or duplicate Futures V2 owned cancellation scope")
 		}
 		byContract[g.Contract] = g
-	}
-	path := StandardFuturesV2OwnedCancelResolvePath
-	if execute {
-		path = StandardFuturesV2OwnedCancelExecutePath
 	}
 	return http.HandlerFunc(func(out http.ResponseWriter, r *http.Request) {
 		out.Header().Set("Cache-Control", "private, no-store")

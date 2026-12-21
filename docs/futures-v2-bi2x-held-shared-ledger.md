@@ -123,3 +123,12 @@ This is local draft evidence and an isolated rehearsal, not a public or
 production release. The normal applications do not mount BI2X cancel/close
 or activate these roles; approved real scope, signed evidence, funds,
 delivery and a combined cutover/rollback rehearsal remain separate.
+
+The dedicated BI2X private cancellation constructors are also available for
+held integration rehearsal only: `/internal/v2/futures/bi2x/held/cancel/resolve`
+and `/internal/v2/futures/bi2x/held/cancel/execute`. They require explicit held
+configuration, exact single-market mTLS identity and lease plus the distinct
+native resolver/executor. The stock paths remain closed to BI2X. Private HTTP
+tests reach native SQL for the actual first refund and cold exact replay,
+then require a new independently signed sequence to restore the book without
+the cancelled remainder. These constructors do not mount themselves.

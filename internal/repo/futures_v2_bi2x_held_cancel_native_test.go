@@ -120,8 +120,32 @@ func runNativeBI2XHeldOwnedCancel(t *testing.T, ctx context.Context, admin *pgxp
 		pending.FilledBeforeRaw != 100_000_000 || pending.PositionHoldBeforeRaw != 20_000_000 {
 		t.Fatal("resolve changed money or incorrect original remainder", pending, e)
 	}
+	nativeHTTP := func(expectReplay bool) {
+		t.Helper()
+		probe := filepath.Join(work, "bi2x-shared-https-probe")
+		f, err := os.Lstat(probe)
+		if err != nil || !f.Mode().IsRegular() || f.Mode().Perm() != 0700 {
+			t.Fatal("invalid owned cancellation HTTP fixture binary")
+		}
+		payload, err := json.Marshal(struct {
+			ID           StandardV2WriteIdentity
+			Pins         BI2XHeldCancelPins
+			Input        StandardFuturesV2CancelInput
+			ExpectReplay bool
+		}{id, p, input, expectReplay})
+		if err != nil || os.WriteFile(filepath.Join(work, "bi2x-shared-cancel-evidence.json"), payload, 0600) != nil {
+			t.Fatal("failed writing owned isolated cancellation input", err)
+		}
+		run := exec.CommandContext(ctx, probe, "-test.run", "^TestNativeBI2XSharedHeldPrivateCancel$", "-test.v")
+		if out, err := run.CombinedOutput(); err != nil {
+			t.Fatalf("held private BI2X cancellation transport failed: %v %s", err, out)
+		} else {
+			t.Logf("%s", out)
+		}
+	}
+	nativeHTTP(false)
 	applied, e := x.Apply(ctx, id, input)
-	if e != nil || !ValidOwnedCancelResult(input, applied) || applied.Receipt.Replayed || applied.ReleasedRaw != 20_000_000 ||
+	if e != nil || !ValidOwnedCancelResult(input, applied) || !applied.Receipt.Replayed || applied.ReleasedRaw != 20_000_000 ||
 		applied.PositionHoldBeforeRaw != 20_000_000 || applied.PositionHoldAfterRaw != 20_000_000 || applied.WalletTotalAfterRaw != 100_000_000 {
 		t.Fatal("cancel did not release sole open hold; position funds must stay", applied, e)
 	}
@@ -134,6 +158,7 @@ func runNativeBI2XHeldOwnedCancel(t *testing.T, ctx context.Context, admin *pgxp
 		t.Fatalf("cold BI2X cancellation restart: %v %s", e, output)
 	}
 	admin.Reset()
+	nativeHTTP(true)
 	recovered, e := newRole(false, p).Apply(ctx, id, input)
 	again, f := newRole(true, p).Apply(ctx, id, input)
 	applied.Receipt.Replayed = true

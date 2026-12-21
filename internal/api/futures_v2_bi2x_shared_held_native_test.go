@@ -36,6 +36,7 @@ func TestNativeBI2XSharedHeldPrivateRecovery(t *testing.T) {
 	}
 	raw, e := os.ReadFile(path)
 	var f struct {
+		Phase    string
 		Pins     repo.BI2XHeldRecoveryPins
 		ID       repo.StandardV2WriteIdentity
 		Req      repo.StandardV2RecoveryRequest
