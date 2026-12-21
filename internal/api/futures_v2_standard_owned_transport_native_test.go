@@ -368,6 +368,21 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 		Scan(&durableDigest, &durableGeneration); e != nil || durableDigest != actual.CommandDigest || int64(durableGeneration) != actual.WriterEpoch {
 		t.Fatal("transport metadata differs from its immutable custody receipt", e)
 	}
+	holdCount := 2
+	if os.Getenv("BITDX_NATIVE_STANDARD_CANCEL_HTTP") == "1" {
+		// Test-only transport fixture connects normal HTTP to already verified
+		// disposable PostgreSQL, never a production matcher or DB credential.
+		nativeStandardHTTPPartialCancel(t, ctx, admin, o, root, maker, symbol, release, ep, writer, gen+1, nextToken)
+		holdCount++
+		// Restart invalidates the original owned-route pool as well.
+		postCancel, err := repo.NewStandardV2OwnedAuthorityClient(ctx, dsn, repo.StandardV2WriteScope{ReleaseRef: release, Epoch: ep, SymbolsCSV: symbol})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer postCancel.Close()
+		authority = postCancel
+		restarted, restartedClient = server(uri)
+	}
 	if _, e = admin.Exec(ctx, `UPDATE bitdx_v2_authority.ordinary_hold_leases_v1 SET active=false WHERE symbol=$1`, symbol); e != nil {
 		t.Fatal(e)
 	}
@@ -377,7 +392,7 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	if e = admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM bitdx_v2_authority.ordinary_hold_receipts_v1),
 	 (SELECT count(*) FROM bitdx_v2_authority.ordinary_owned_opening_preparations_v1),
 	 (SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1),
-	 (SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fill_outbox_v1)`).Scan(&holds, &proofs, &receipts, &events); e != nil || holds != 2 || proofs != 1 || receipts != 1 || events != 1 {
+	 (SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fill_outbox_v1)`).Scan(&holds, &proofs, &receipts, &events); e != nil || holds != holdCount || proofs != 1 || receipts != 1 || events != 1 {
 		t.Fatalf("unexpected native effects: %d/%d/%d/%d %v", holds, proofs, receipts, events, e)
 	}
 	t.Log("native private mTLS owned gateway/lease denied spoofing and stale scope; one exact opening proof and audit across authenticated retries")

@@ -117,3 +117,38 @@ unheld scope and return only a durable bound outcome. No frontend change,
 production route enablement, cancellation, closing, or fresh custody proof
 is supplied by this bridge. The normal HTTP tests use an injected sink to
 test routing and fail-closed behavior, not to claim real transport is ready.
+
+### Default-off normal HTTP cancellation bridge
+
+The normal POST /trade/cancel handler now has a separate optional held-market
+adapter. Neither a request's authenticated session nor its intent reference
+can create a cancellation approval. The configured sink must independently
+verify the exact intent, authenticated owner, order, release/epoch, current
+writer and expected order version, then commit and reconcile the native wallet
+cancel before reporting success. The handler derives a stable correlation ID
+and command digest from those exact terms and validates the authoritative
+receipt, preservation of filled quantity and position collateral, release of
+only the remaining order hold, and unchanged quote wallet total. The public
+response includes only the original order ID, terminal status and filled
+quantity. Lost replies get an unconfirmed response; retry only the same
+order, version and cancel reference without inventing another intent.
+
+Standard production registration leaves the cancellation adapter nil. V2
+order IDs, requested V2 cancellations and explicitly held V2 symbols cannot
+fall back to the legacy cancel operation. No live cancellation provider is
+created by this code. The real matcher still needs its independently approved
+cancel consent/intent producer, exact private ticket-to-intent resolver, and
+a held cancel transport that binds its authoritative wallet receipt back to
+the order book. It must reject unmatched retry or stale writer and must not
+unlock separately after an uncertain wallet commit.
+
+The normal HTTP race test exercises ownership, stale version, spoofed
+ticket, preserved filled collateral, uncertainty, exact replay and rejection
+of fabricated effects. The disposable native combined test adds
+BITDX_NATIVE_STANDARD_CANCEL_HTTP=1 to the existing signed owned-opening
+harness. In that test only, an independently staged synthetic cancel intent
+for the actually partially filled order is executed by the canonical SQL
+wallet operation through the injected fixture sink. The fixture drops the
+first HTTP outcome after commit, restarts PostgreSQL, and rebuilds the gateway
+and wallet connection before retrying. Production still has no corresponding
+approved sink or cancel authorization producer.

@@ -26,6 +26,8 @@ type TradeServer struct {
 	// StandardOpeningV2 is nil in the standard production registration unless an
 	// independently verified, held-only matcher sink is explicitly provisioned.
 	StandardOpeningV2 *StandardFuturesV2OpeningGateway
+	// StandardCancelV2 is independently configured and remains nil in normal startup.
+	StandardCancelV2 *StandardFuturesV2CancelGateway
 
 	// acctLocks serializes reconcileOrderBalance + order submission per
 	// account. Without this, two orders from the same account placed close
@@ -248,9 +250,12 @@ func missingSpotBudgetEndpoint(err error) bool {
 }
 
 type tradeCancelRequest struct {
-	Symbol  string `json:"symbol"`
-	Market  string `json:"market"`
-	OrderID string `json:"orderId"`
+	Symbol                string `json:"symbol"`
+	Market                string `json:"market"`
+	OrderID               string `json:"orderId"`
+	V2CancelIntentID      string `json:"v2CancelIntentId,omitempty"`
+	V2CancelConsentDigest string `json:"v2CancelConsentDigest,omitempty"`
+	V2ExpectedVersion     int64  `json:"v2ExpectedVersion,omitempty"`
 }
 
 type attachedOrderRequest struct {
@@ -739,6 +744,9 @@ func (s *TradeServer) Cancel(w http.ResponseWriter, r *http.Request) {
 	var req tradeCancelRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if s.routeStandardFuturesV2Cancel(w, r, accountID, req) {
 		return
 	}
 	if strings.TrimSpace(req.Symbol) == "" || strings.TrimSpace(req.Market) == "" || strings.TrimSpace(req.OrderID) == "" {
