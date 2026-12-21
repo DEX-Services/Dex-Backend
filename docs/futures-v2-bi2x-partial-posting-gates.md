@@ -187,9 +187,58 @@ bases, and the terminal P&L under the same loss/zero-fee rules. The shared
 movement projection preserves separate V1, slice and terminal identities
 in the contiguous cash-chain calculation.
 
-There is still no signed grant importer or terminal three-party physical
-permit consumer. Both new economic insertions remain hard denied, and the
-compound physical audit refuses terminal cash until the terminal native CAS
-and its physical permit consumption are composed. This fixture does not
-execute partial money movement, terminal re-close or Kafka, and it neither
-replaces the legacy guards nor grants access to an existing runtime role.
+This contract layer by itself neither imports a signed grant nor consumes
+terminal permits. The inserts remain hard denied unless the separate
+fixture-only intake, native CAS and physical permit consumer described
+below are composed. It neither replaces the legacy guards nor grants
+access to an existing runtime role.
+
+### Integrated terminal wallet body and opt-in bridge
+
+The isolated-only `futures_v2_ordinary_native_terminal_permits_v2.sql`
+contains the actual private terminal execution body: derive the two active
+owner releases and the same-contract clearing posting from an immutable
+terminal receipt; CAS both exact residuals to durable zero heads; consume
+one transaction/account/market/currency/delta-bound permit per physical
+wallet row; CAS the pool; and defer physical cash, immutable histories and
+mixed V1/slice/terminal audit until COMMIT. Cold replay compares the exact
+command digest, writer fence and original consumed permits and returns the
+receipt without moving cash. No caller supplies arbitrary balance deltas.
+
+The separate `bi2x_native_compound_wallet_bridge.sql` is limited to the
+owned disposable database and requires exact legacy function fingerprints.
+It puts the unified V2 permit fallback after all unchanged original
+custody branches, and invokes mixed audit only when a scoped BI2X V2 receipt
+exists. Default runtime setup does not load this bridge or grant a role.
+The legacy regression loads this bridge to exercise existing V1 cash and
+unauthorized-V2 refusal. A positive demo payout additionally requires the
+separate independently signed intake and dedicated isolated writer.
+
+### Complete isolated Sydney result
+
+The disposable suite ran three fresh, serialized phases. The legacy
+full-lot close and existing recovery/cancellation checks passed. The exact
+one-atom-short terminal attempt failed closed after an approved slice,
+leaving balances, residual versions and receipt/permit counts unchanged
+relative to the pre-attempt snapshot. The independently authorized funded
+path committed both a half-lot slice and the final half-lot residual close.
+Wallet totals in BI2XUSD were long 100 → 115 → 130, short 100 → 95 → 90,
+and same-contract clearing 40 → 30 → 20. The 8 and 10 remaining collateral
+locks went to zero only at final close. The unrelated BTC clearing balance
+remained 70. Both exact retries and the physical PostgreSQL restart
+preserved the financial outcomes without a second debit.
+
+The separately authenticated observer read four actual Apache Kafka 4.4.0
+offsets (two intentionally duplicated logical events), verified the signed
+committed-wallet event bytes and independently persisted exactly two
+immutable receipts. Re-reading the same broker offsets after a physical
+PostgreSQL restart returned the original first offsets rather than
+creating new receipts. Native scope and fixture TLS 1.3 were checked;
+plaintext was rejected. PostgreSQL/Kafka processes were torn down.
+
+Verified whole candidate manifest:
+`ea7d039ece77022de2e961f38c292c7d1412d428dbfb9fed6abe8dee21976336`.
+This is an isolated BI2X exact-divisible, isolated, Limit GTC, zero-close-fee
+paired-close result. It is not a production release, public route, real
+funding authorization, or proof of Market/Cross, other contracts, or
+nonzero-fee handling.

@@ -29,7 +29,11 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 	if os.Getenv("BITDX_BI2X_SHARED_NATIVE") != "1" {
 		t.Skip("owned shared-ledger BI2X rehearsal only")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	limit := 40 * time.Second
+	if os.Getenv("BITDX_BI2X_COMPOUND_REAL_DEMO_NATIVE") == "1" {
+		limit = 165 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	work, e := filepath.EvalSymlinks(os.Getenv("DEX_BI2X_SHARED_TEST_DIR"))
 	info, ie := os.Lstat(work)
@@ -226,7 +230,14 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 	}
 	_, e = call(id.Symbol, anchor, runtime[:], input{op: "confirmOpening", oid: "book-" + strings.Repeat("a", 64)})
 	checkNegative(e, "P8701")
-	do(`INSERT INTO bitdx_v2_authority.ordinary_close_allocation_proofs_v1 VALUES($1,$2,$3,$4,'BI2XUSD',40000000,40000000,$5,$6,clock_timestamp()+interval '10 minutes',true)`, rel, ep, id.Symbol, custodyAcct, fundRef, custodyRef)
+	fundRaw := int64(40_000_000)
+	if os.Getenv("BITDX_BI2X_COMPOUND_TEST_SHORTFALL") == "1" {
+		if os.Getenv("BITDX_BI2X_COMPOUND_REAL_DEMO_NATIVE") != "1" {
+			t.Fatal("shortfall reserved for the exact native combined demo checks")
+		}
+		fundRaw = 19_999_999
+	}
+	do(`INSERT INTO bitdx_v2_authority.ordinary_close_allocation_proofs_v1 VALUES($1,$2,$3,$4,'BI2XUSD',$7,$7,$5,$6,clock_timestamp()+interval '10 minutes',true)`, rel, ep, id.Symbol, custodyAcct, fundRef, custodyRef, fundRaw)
 	tx, e := admin.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if e != nil {
 		t.Fatal(e)
@@ -788,7 +799,7 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 	e = admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM bitdx_v2_authority.ordinary_hold_leases_v1),
 	 (SELECT principal_raw FROM bitdx_v2_authority.ordinary_close_pools_v1 WHERE symbol='BTC-BI2XUSD'),
 	 (SELECT principal_raw FROM bitdx_v2_authority.ordinary_close_pools_v1 WHERE symbol='BI2X-BI2XUSD')`).Scan(&total, &btcCash, &bi2xCash)
-	if e != nil || total != 10 || btcCash != 70000000 || bi2xCash != 40000000 || before != prior() {
+	if e != nil || total != 10 || btcCash != 70000000 || bi2xCash != fundRaw || before != prior() {
 		t.Fatal("shared book identity or exact custody shifted", e)
 	}
 	runPrivateRecovery := func(phase string, req StandardV2RecoveryRequest, state []byte) {
@@ -861,6 +872,10 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 		open("high", 14_000_000_000)
 		activeCheckpoint = "fixture-bi2x-preclose-checkpoint"
 		beforeClose := fixtureAnchor(id, activeCheckpoint, 4)
+		if os.Getenv("BITDX_BI2X_COMPOUND_REAL_DEMO_NATIVE") == "1" {
+			runNativeBI2XCompoundDemo(t, ctx, admin, id, work, activeCheckpoint, pins.RuntimeDigest, private, prior)
+			return
+		}
 		if os.Getenv("BITDX_BI2X_HELD_CLOSE_MATCHER_PROBE") != "" {
 			runPrivateRecovery("preclose", StandardV2RecoveryRequest{Symbol: id.Symbol, CheckpointRef: activeCheckpoint, MinimumSequence: 4}, []byte(beforeClose))
 		}

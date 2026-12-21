@@ -9,6 +9,10 @@ port=${BITDX_BI2X_SHARED_TEST_PORT:-56674}
 case "$port" in ''|*[!0-9]*) exit 2 ;; esac
 work=$(mktemp -d /tmp/bitdx-bi2x-shared-native-XXXXXXXX)
 cleanup() {
+ if [ -n "${compound_kafka_pid:-}" ]; then
+  kill -TERM "$compound_kafka_pid" 2>/dev/null || :
+  wait "$compound_kafka_pid" 2>/dev/null || :
+ fi
  if [ -f "$work/data/postmaster.pid" ]; then "$pg/pg_ctl" -D "$work/data" -m immediate -w stop >/dev/null 2>&1 || return 1; fi
  rm -rf "$work"
 }
@@ -43,6 +47,16 @@ work_mem = 1MB
 maintenance_work_mem = 16MB
 jit = off
 EOF2
+if [ "${BITDX_BI2X_COMPOUND_REAL_DEMO_NATIVE:-0}" = 1 ]; then
+ # Dedicated test credentials authenticate only over loopback TLS.
+ # The exact named roles do not inherit any legacy capabilities.
+ cp "$work/data/pg_hba.conf" "$work/hba-original"
+ cat >"$work/data/pg_hba.conf" <<'HBA'
+hostnossl bitdx_bi2x_shared_fixture bitdx_fixture_compound_signed_importer,bitdx_fixture_compound_demo_writer,bitdx_fixture_compound_recovery_reader,bitdx_fixture_compound_kafka_observer 127.0.0.1/32 reject
+hostssl   bitdx_bi2x_shared_fixture bitdx_fixture_compound_signed_importer,bitdx_fixture_compound_demo_writer,bitdx_fixture_compound_recovery_reader,bitdx_fixture_compound_kafka_observer 127.0.0.1/32 scram-sha-256
+HBA
+ cat "$work/hba-original" >>"$work/data/pg_hba.conf"
+fi
 "$pg/pg_ctl" -D "$work/data" -l "$work/postgres.log" -w start >/dev/null
 dbname=bitdx_bi2x_shared_fixture
 "$pg/createdb" -h "$work" -p "$port" -U bitdx_fixture_owner "$dbname"
@@ -72,9 +86,14 @@ psql -f internal/repo/sql/futures_v2_ordinary_owned_authority_v1.sql
 psql -f internal/repo/sql/futures_v2_ordinary_owned_transport_v1.sql
 psql -f internal/repo/sql/futures_v2_ordinary_opening_settlement_binding_v1.sql
 psql -f internal/repo/sql/futures_v2_ordinary_owned_opening_confirmation_v1.sql
-psql <<'SQL'
+fundRaw=40000000
+if [ "${BITDX_BI2X_COMPOUND_TEST_SHORTFALL:-0}" = 1 ]; then
+ [ "${BITDX_BI2X_COMPOUND_REAL_DEMO_NATIVE:-0}" = 1 ] || exit 2
+ fundRaw=19999999
+fi
+psql -v fundraw="$fundRaw" <<'SQL'
 INSERT INTO public.user_balances(user_id,market_type,"BI2XUSD","BI2XUSD_locked") VALUES
- ('fixture-btc-ordinary','FUTURES',70000000,0),('fixture-bi2x-ordinary','FUTURES',40000000,0);
+ ('fixture-btc-ordinary','FUTURES',70000000,0),('fixture-bi2x-ordinary','FUTURES',:'fundraw'::bigint,0);
 SET ROLE bitdx_futures_v2_wallet_authority;
 INSERT INTO bitdx_v2_authority.ordinary_hold_leases_v1
 SELECT 'canonical-fixture-release',11,s,'wallet-fixture-writer',13,sha256(convert_to(s||'initial-synthetic-lease','UTF8')),
@@ -188,6 +207,71 @@ if [ "${BITDX_BI2X_NATIVE_COMPOUND_CONTRACT_NATIVE:-0}" = 1 ]; then
  [ "${BITDX_BI2X_NATIVE_RESIDUAL_HEADS_NATIVE:-0}" = 1 ] || exit 2
  psql -f internal/repo/sql/futures_v2_ordinary_compound_close_contract_v2.sql
 fi
+if [ "${BITDX_BI2X_NATIVE_TERMINAL_PERMITS_NATIVE:-0}" = 1 ]; then
+ [ "${BITDX_BI2X_NATIVE_COMPOUND_CONTRACT_NATIVE:-0}" = 1 ] || exit 2
+ psql -f internal/repo/sql/futures_v2_ordinary_native_terminal_permits_v2.sql
+ psql -f internal/repo/testdata/bi2x_native_compound_wallet_bridge.sql
+fi
+# The positive fixture has its own narrow principals. Never install these in
+# production or fall back to the pre-existing held wallet/writer principals.
+if [ "${BITDX_BI2X_COMPOUND_REAL_DEMO_NATIVE:-0}" = 1 ]; then
+ [ "${BITDX_BI2X_NATIVE_TERMINAL_PERMITS_NATIVE:-0}" = 1 ] && [ "${BITDX_BI2X_HELD_CLOSE_NATIVE:-0}" = 1 ] || exit 2
+ [ -n "${BITDX_BI2X_NATIVE_PREBUILT_DIR:-}" ] || exit 2
+ psql -f internal/repo/testdata/bi2x-compound-fixture-private-tls.sql
+ for part in intake action_intake execution kafka_receipts; do
+  psql -f "internal/repo/sql/futures_v2_ordinary_compound_demo_${part}_v2.sql"
+ done
+ ip=$(openssl rand -hex 24)
+ wp=$(openssl rand -hex 24)
+ rp=$(openssl rand -hex 24)
+ kp=$(openssl rand -hex 24)
+ psql -v ip="$ip" -v wp="$wp" -v rp="$rp" -v kp="$kp" <<'SQL'
+CREATE ROLE bitdx_fixture_compound_signed_importer LOGIN PASSWORD :'ip';
+CREATE ROLE bitdx_fixture_compound_demo_writer LOGIN PASSWORD :'wp';
+CREATE ROLE bitdx_fixture_compound_recovery_reader LOGIN PASSWORD :'rp';
+CREATE ROLE bitdx_fixture_compound_kafka_observer LOGIN PASSWORD :'kp';
+GRANT USAGE ON SCHEMA bitdx_fixture_tls_private TO bitdx_fixture_compound_signed_importer;
+GRANT EXECUTE ON FUNCTION bitdx_fixture_tls_private.definer_connection_unit() TO bitdx_fixture_compound_signed_importer;
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_fixture_compound_signed_importer,
+ bitdx_fixture_compound_demo_writer,bitdx_fixture_compound_recovery_reader,bitdx_fixture_compound_kafka_observer;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.import_ordinary_compound_demo_grant_v2(bytea,bytea,bytea,bytea),
+ bitdx_v2_authority.import_ordinary_compound_demo_action_v2(bytea,bytea) TO bitdx_fixture_compound_signed_importer;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.execute_ordinary_compound_demo_v2(text,bytea,bytea,text)
+ TO bitdx_fixture_compound_demo_writer;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.read_ordinary_compound_demo_snapshot_v2(text,bytea)
+ TO bitdx_fixture_compound_recovery_reader;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.import_ordinary_compound_demo_kafka_receipt_v2(text,bytea,bytea,bytea)
+ TO bitdx_fixture_compound_kafka_observer;
+SQL
+ export DEX_BI2X_COMPOUND_IMPORT_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_fixture_compound_signed_importer password=$ip sslmode=verify-full sslrootcert=$work/server.crt"
+ export DEX_BI2X_COMPOUND_WRITE_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_fixture_compound_demo_writer password=$wp sslmode=verify-full sslrootcert=$work/server.crt"
+ export DEX_BI2X_COMPOUND_READ_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_fixture_compound_recovery_reader password=$rp sslmode=verify-full sslrootcert=$work/server.crt"
+ export DEX_BI2X_COMPOUND_KAFKA_OBSERVER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_fixture_compound_kafka_observer password=$kp sslmode=verify-full sslrootcert=$work/server.crt"
+ if [ "${BITDX_BI2X_COMPOUND_FENCE_PREFLIGHT_ONLY:-0}" = 1 ]; then
+  . internal/repo/testdata/bi2x-compound-fixture-fence-preflight.sh
+  compound_fixture_fence_preflight
+  exit 0
+ fi
+ tls_actual=$(PGPASSWORD="$ip" "$pg/psql" -X -qAt -v ON_ERROR_STOP=1   "host=127.0.0.1 port=$port dbname=$dbname user=bitdx_fixture_compound_signed_importer sslmode=verify-full sslrootcert=$work/server.crt"   -c 'SELECT bitdx_fixture_tls_private.definer_connection_unit()')
+ case "$tls_actual" in
+ 'TLSv1.3|hidden') printf '%s\n' SYDNEY_4D_DEFINER_TLS_NATIVE_TRUE_STATS_FIELDS_HIDDEN ;;
+ 'TLSv1.3|visible') printf '%s\n' SYDNEY_4D_DEFINER_TLS_NATIVE_TRUE_STATS_FIELDS_VISIBLE ;;
+ *) echo 'compound fixture native TLS witness did not establish TLS 1.3' >&2; exit 2 ;;
+ esac
+ if PGPASSWORD="$ip" "$pg/psql" -X -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=verbose   "host=127.0.0.1 port=$port dbname=$dbname user=bitdx_fixture_compound_signed_importer sslmode=disable"   -c 'SELECT 1' >"$work/plaintext-denial.log" 2>&1; then
+  echo 'plaintext V2 fixture connection was unexpectedly accepted' >&2; exit 2
+ fi
+ grep -E 'pg_hba.conf rejects connection.*no encryption' "$work/plaintext-denial.log" >/dev/null
+ psql <<'SQL'
+DROP FUNCTION bitdx_fixture_tls_private.definer_connection_unit();
+REVOKE USAGE ON SCHEMA bitdx_fixture_tls_private FROM bitdx_fixture_compound_signed_importer;
+SQL
+ unset ip wp rp kp
+ if [ "${BITDX_BI2X_COMPOUND_TEST_SHORTFALL:-0}" != 1 ]; then
+  . internal/repo/testdata/bi2x-compound-fixture-kafka.sh
+  compound_kafka_start
+ fi
+fi
 if [ "${BITDX_BI2X_HELD_PUBLICATION_NATIVE:-0}" = 1 ]; then
  [ "${BITDX_BI2X_HELD_CLOSE_NATIVE:-0}" = 1 ] || exit 2
  psql -f internal/repo/sql/futures_v2_ordinary_publication_journal_v1.sql
@@ -263,12 +347,17 @@ if [ -n "${BITDX_BI2X_NATIVE_PREBUILT_DIR:-}" ]; then
  done
  cp "$BITDX_BI2X_NATIVE_PREBUILT_DIR/api.test" "$work/bi2x-shared-https-probe"
  chmod 700 "$work/bi2x-shared-https-probe"
- (cd internal/repo; "$BITDX_BI2X_NATIVE_PREBUILT_DIR/repo.test" -test.run '^TestNativeBI2XHeldSharedCanonicalLedger$' -test.v -test.timeout 90s)
+ duration=90s
+ [ "${BITDX_BI2X_COMPOUND_REAL_DEMO_NATIVE:-0}" != 1 ] || duration=180s
+ (cd internal/repo; "$BITDX_BI2X_NATIVE_PREBUILT_DIR/repo.test" -test.run '^TestNativeBI2XHeldSharedCanonicalLedger$' -test.v -test.timeout "$duration")
 else
  go test -race -c -o "$work/bi2x-shared-https-probe" ./internal/api
  chmod 700 "$work/bi2x-shared-https-probe"
  go test -race -count=1 ./internal/repo -run '^TestNativeBI2XHeldSharedCanonicalLedger$' -v
 fi
+# Compatibility cases intentionally expect all new execution capabilities
+# to be refused. They run in the first, fresh phase of the same batch.
+if [ "${BITDX_BI2X_COMPOUND_REAL_DEMO_NATIVE:-0}" = 1 ]; then exit 0; fi
 if [ "${BITDX_BI2X_PARTIAL_POSTED_AUDIT_NATIVE:-0}" = 1 ]; then
  psql -f internal/repo/testdata/bi2x_partial_posted_audit_native.sql
 fi
@@ -285,4 +374,7 @@ if [ "${BITDX_BI2X_NATIVE_RESIDUAL_HEADS_NATIVE:-0}" = 1 ]; then
 fi
 if [ "${BITDX_BI2X_NATIVE_COMPOUND_CONTRACT_NATIVE:-0}" = 1 ]; then
  psql -f internal/repo/testdata/bi2x_native_compound_contract_fixture.sql
+fi
+if [ "${BITDX_BI2X_NATIVE_TERMINAL_PERMITS_NATIVE:-0}" = 1 ]; then
+ psql -f internal/repo/testdata/bi2x_native_terminal_permits_fixture.sql
 fi
