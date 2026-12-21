@@ -156,6 +156,12 @@ type standardTreasuryStatus struct {
 
 func standardOrdinaryTreasuryAdminHandler(session *Server, roles ordinaryAdminProfileLookup, cfg StandardOrdinaryTreasuryAdminConfig,
 	proxy netip.Addr, scope map[string]bool, ready bool) http.HandlerFunc {
+	return ordinaryTreasuryAdminWithAuth(func(w http.ResponseWriter, r *http.Request) (string, bool) {
+		return authenticateOrdinaryClearingSuperAdmin(w, r, session, roles)
+	}, cfg, proxy, scope, ready)
+}
+
+func ordinaryTreasuryAdminWithAuth(authorize ordinaryAdminAuthorize, cfg StandardOrdinaryTreasuryAdminConfig, proxy netip.Addr, scope map[string]bool, ready bool) http.HandlerFunc {
 	return func(out http.ResponseWriter, r *http.Request) {
 		out.Header().Set("Cache-Control", "private, no-store")
 		out.Header().Set("X-Content-Type-Options", "nosniff")
@@ -187,7 +193,7 @@ func standardOrdinaryTreasuryAdminHandler(session *Server, roles ordinaryAdminPr
 			writeError(out, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		actor, ok := authenticateOrdinaryClearingSuperAdmin(out, r, session, roles)
+		actor, ok := authorize(out, r)
 		if !ok {
 			return
 		}

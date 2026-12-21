@@ -50,6 +50,18 @@ func RegisterStandardOrdinaryClearingAdmin(mux *http.ServeMux, admin *AdminServe
 }
 
 func standardOrdinaryClearingAdminHandler(session *Server, roles ordinaryAdminProfileLookup, cfg StandardOrdinaryClearingAdminConfig, scope []string, secureConfig bool) http.HandlerFunc {
+	return ordinaryClearingAdminWithAuth(func(w http.ResponseWriter, r *http.Request) (string, bool) {
+		if session == nil || session.JWT == nil || roles == nil {
+			writeError(w, http.StatusServiceUnavailable, "ordinary clearing data unavailable")
+			return "", false
+		}
+		return authenticateOrdinaryClearingSuperAdmin(w, r, session, roles)
+	}, cfg, scope, secureConfig)
+}
+
+type ordinaryAdminAuthorize func(http.ResponseWriter, *http.Request) (string, bool)
+
+func ordinaryClearingAdminWithAuth(authorize ordinaryAdminAuthorize, cfg StandardOrdinaryClearingAdminConfig, scope []string, secureConfig bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -72,11 +84,7 @@ func standardOrdinaryClearingAdminHandler(session *Server, roles ordinaryAdminPr
 			writeError(w, http.StatusBadRequest, "parameters and request bodies not allowed")
 			return
 		}
-		if session == nil || session.JWT == nil || roles == nil {
-			writeError(w, http.StatusServiceUnavailable, "ordinary clearing data unavailable")
-			return
-		}
-		if _, ok := authenticateOrdinaryClearingSuperAdmin(w, r, session, roles); !ok {
+		if _, ok := authorize(w, r); !ok {
 			return
 		}
 		if !secureConfig || cfg.Reader == nil {
