@@ -99,6 +99,28 @@ GRANT EXECUTE ON FUNCTION bitdx_v2_authority.read_ordinary_bi2x_held_v1(text,big
 GRANT EXECUTE ON FUNCTION bitdx_v2_authority.read_ordinary_recovery_snapshot_v1(text,bigint,text,text,bigint,bytea,bigint,text)
  TO bitdx_futures_v2_recovery_caller;
 SQL
+if [ "${BITDX_BI2X_HELD_CANCEL_NATIVE:-0}" = 1 ]; then
+ psql -f internal/repo/sql/futures_v2_ordinary_owned_cancel_transport_v1.sql
+ psql -f internal/repo/sql/futures_v2_ordinary_bi2x_held_cancel_v1.sql
+ cancelread=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+ cancelwrite=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+ stockcancel=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+ psql -v cancelread="$cancelread" -v cancelwrite="$cancelwrite" -v stockcancel="$stockcancel" <<'SQL'
+CREATE ROLE bitdx_futures_v2_bi2x_cancel_resolver LOGIN PASSWORD :'cancelread';
+CREATE ROLE bitdx_futures_v2_bi2x_cancel_executor LOGIN PASSWORD :'cancelwrite';
+CREATE ROLE bitdx_futures_v2_cancel_resolver LOGIN PASSWORD :'stockcancel';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_bi2x_cancel_resolver,bitdx_futures_v2_bi2x_cancel_executor,bitdx_futures_v2_cancel_resolver;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.resolve_ordinary_bi2x_owned_cancel_v1(text,bigint,text,bigint,text,bytea,text,bytea,bytea,text,bytea)
+ TO bitdx_futures_v2_bi2x_cancel_resolver;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.execute_ordinary_bi2x_owned_cancel_v1(text,bigint,text,bigint,text,bytea,text,bytea,bytea,text,bytea)
+ TO bitdx_futures_v2_bi2x_cancel_executor;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.resolve_ordinary_owned_cancel_v1(text,bigint,text,bigint,text,bytea,text,bytea,bytea)
+ TO bitdx_futures_v2_cancel_resolver;
+SQL
+ export DEX_BI2X_CANCEL_READ_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_cancel_resolver password=$cancelread sslmode=verify-full sslrootcert=$work/server.crt"
+ export DEX_BI2X_CANCEL_WRITE_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_cancel_executor password=$cancelwrite sslmode=verify-full sslrootcert=$work/server.crt"
+ export DEX_BI2X_STOCK_CANCEL_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_cancel_resolver password=$stockcancel sslmode=verify-full sslrootcert=$work/server.crt"
+fi
 export BITDX_BI2X_SHARED_NATIVE=1
 export DEX_BI2X_SHARED_OWNER_DSN="host=$work port=$port dbname=$dbname user=bitdx_fixture_owner sslmode=disable"
 export DEX_BI2X_SHARED_WRITER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_held_writer password=$writerpass sslmode=verify-full sslrootcert=$work/server.crt"

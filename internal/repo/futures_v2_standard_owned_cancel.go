@@ -99,6 +99,7 @@ func validFreshOwnedCancelResolution(in StandardFuturesV2CancelInput, out Standa
 type StandardV2OwnedCancelAuthority struct {
 	client  *standardV2AuthorityClient
 	execute bool
+	held    *BI2XHeldCancelPins
 }
 
 func NewStandardV2OwnedCancelAuthority(ctx context.Context, dsn string, scope StandardV2WriteScope, execute bool) (*StandardV2OwnedCancelAuthority, error) {
@@ -112,6 +113,36 @@ func NewStandardV2OwnedCancelAuthority(ctx context.Context, dsn string, scope St
 	}
 	return &StandardV2OwnedCancelAuthority{client: c, execute: execute}, nil
 }
+
+const (
+	BI2XHeldCancelResolverRole = "bitdx_futures_v2_bi2x_cancel_resolver"
+	BI2XHeldCancelExecutorRole = "bitdx_futures_v2_bi2x_cancel_executor"
+	bi2xCancelResolverProc     = "bitdx_v2_authority.resolve_ordinary_bi2x_owned_cancel_v1(text,bigint,text,bigint,text,bytea,text,bytea,bytea,text,bytea)"
+	bi2xCancelExecutorProc     = "bitdx_v2_authority.execute_ordinary_bi2x_owned_cancel_v1(text,bigint,text,bigint,text,bytea,text,bytea,bytea,text,bytea)"
+)
+
+type BI2XHeldCancelPins struct {
+	HeldOnly                     bool
+	CheckpointRef, RuntimeDigest string
+}
+
+// NewBI2XHeldCancelAuthority uses different PostgreSQL roles/procedures.
+// This does not register either the public or standard private listener.
+func NewBI2XHeldCancelAuthority(ctx context.Context, dsn string, scope StandardV2WriteScope, p BI2XHeldCancelPins, execute bool) (*StandardV2OwnedCancelAuthority, error) {
+	if !p.HeldOnly || scope.SymbolsCSV != BI2XHeldSymbol || !recoveryHex(p.RuntimeDigest) || !recoveryID.MatchString(p.CheckpointRef) {
+		return nil, ErrStandardV2WriteInvalid
+	}
+	role, proc := BI2XHeldCancelResolverRole, bi2xCancelResolverProc
+	if execute {
+		role, proc = BI2XHeldCancelExecutorRole, bi2xCancelExecutorProc
+	}
+	c, e := newStandardV2AuthorityClient(ctx, dsn, scope, role, "bi2x-held-owned-cancel", proc)
+	if e != nil {
+		return nil, e
+	}
+	return &StandardV2OwnedCancelAuthority{client: c, execute: execute, held: &p}, nil
+}
+
 func (s *StandardV2OwnedCancelAuthority) Close() { s.client.pool.Close() }
 func (s *StandardV2OwnedCancelAuthority) Check(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -129,7 +160,7 @@ func (s *StandardV2OwnedCancelAuthority) Check(ctx context.Context) error {
 func (s *StandardV2OwnedCancelAuthority) Apply(ctx context.Context, id StandardV2WriteIdentity, in StandardFuturesV2CancelInput) (StandardFuturesV2CancelResult, error) {
 	var out StandardFuturesV2CancelResult
 	c := in.Command
-	if s == nil || !ValidOwnedCancelInput(in) || !s.client.symbols[c.Symbol] || c.Symbol != id.Symbol ||
+	if s == nil || (s.held == nil && c.Symbol == BI2XHeldSymbol) || !ValidOwnedCancelInput(in) || !s.client.symbols[c.Symbol] || c.Symbol != id.Symbol ||
 		id.ReleaseRef != s.client.release || id.ReleaseEpoch != s.client.epoch || in.ReleaseRef != id.ReleaseRef ||
 		in.ReleaseEpoch != id.ReleaseEpoch || id.OrderMode != "LIMIT_GTC" || id.Generation < 1 ||
 		!standardV2WriterID.MatchString(id.WriterID) || !standardV2WriterLeaseToken.MatchString(id.LeaseToken) {
@@ -150,7 +181,16 @@ func (s *StandardV2OwnedCancelAuthority) Apply(ctx context.Context, id StandardV
 	consent, _ := hex.DecodeString(in.ConsentDigest)
 	wire, _ := json.Marshal(c)
 	var raw []byte
-	e = tx.QueryRow(ctx, query, id.ReleaseRef, id.ReleaseEpoch, id.Symbol, id.Generation, id.WriterID, lease[:], in.IntentID, consent, wire).Scan(&raw)
+	args := []any{id.ReleaseRef, id.ReleaseEpoch, id.Symbol, id.Generation, id.WriterID, lease[:], in.IntentID, consent, wire}
+	if s.held != nil {
+		query = "SELECT bitdx_v2_authority.resolve_ordinary_bi2x_owned_cancel_v1($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"
+		if s.execute {
+			query = "SELECT bitdx_v2_authority.execute_ordinary_bi2x_owned_cancel_v1($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"
+		}
+		digest, _ := hex.DecodeString(s.held.RuntimeDigest)
+		args = append(args, s.held.CheckpointRef, digest)
+	}
+	e = tx.QueryRow(ctx, query, args...).Scan(&raw)
 	if e != nil {
 		var pe *pgconn.PgError
 		if errors.As(e, &pe) {

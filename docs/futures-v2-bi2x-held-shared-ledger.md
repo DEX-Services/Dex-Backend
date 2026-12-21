@@ -74,3 +74,21 @@ canonical recovery envelope. The native fixture proves it across verified
 mTLS to the same shared ledger after PostgreSQL restart. Wrong writer,
 standard path, and alternate market are denied. It remains unmounted by
 normal startup and does not provide a public or wallet-write route.
+
+## Optional held cancellation
+
+After the base held migration and standard owned-cancel authority, the
+BI2X-specific cancellation migration adds distinct read-only resolver and
+executor roles. Apply no generic grants. It resolves exact independently
+staged owner, order, order version, consent, and command, under current
+held checkpoint/runtime and documented BI2X-only custody. Ordinary
+stock/cancellation roles and the BI2X opening role do not acquire broader
+rights. Browser session alone does not generate approval. None of this
+mounts a public or normal private route.
+
+Set `BITDX_BI2X_HELD_CANCEL_NATIVE=1` for the same shared-ledger
+rehearsal. The demo one-unit remainder releases 20 BI2XUSD once; the
+filled position retains 20 BI2XUSD. Wrong owner, changed order version,
+wrong runtime, ordinary stock resolver and absent consent are denied.
+Cold restart returns the original receipt and audit, and the new signed
+snapshot retains positions without the cancelled open remainder.

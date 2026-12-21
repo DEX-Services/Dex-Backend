@@ -383,6 +383,19 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 	} else {
 		t.Logf("%s", output)
 	}
+	if os.Getenv("BITDX_BI2X_HELD_CANCEL_NATIVE") == "1" {
+		runNativeBI2XHeldOwnedCancel(t, ctx, admin, id, next, pins.RuntimeDigest, buy, work)
+		writer.Reset()
+		const afterCancel = "fixture-bi2x-postcancel-checkpoint"
+		fixtureAnchor(id, afterCancel, 3)
+		req.CheckpointRef, req.MinimumSequence = afterCancel, 3
+		fresh = reader(pins)
+		o, e := fresh.Read(ctx, id, req)
+		if e != nil || !decodeCanonicalRecovery(o.Snapshot, &state) || len(state.Orders) != 0 || len(state.Positions) != 2 ||
+			len(state.Outbox) != 1 || before != prior() {
+			t.Fatal("BI2X partial cancellation changed a settled position, old book or outbox", e)
+		}
+	}
 	do(`UPDATE bitdx_v2_authority.ordinary_bi2x_held_approvals_v1 SET revoked=true WHERE symbol=$1`, id.Symbol)
 	if _, e := fresh.Read(ctx, id, req); !errors.Is(e, ErrStandardV2WriteConflict) {
 		t.Fatal("revoked BI2X evidence served", e)
