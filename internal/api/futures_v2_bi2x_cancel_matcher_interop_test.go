@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dex/dex-backend/internal/repo"
 )
@@ -145,10 +147,64 @@ func runNativeBI2XCancelMatcher(t *testing.T, ctx context.Context, root string, 
 	write("inputs.json", inputs)
 	run := exec.CommandContext(ctx, path, "-test.run", "^TestNativeBI2XHeldCancelUsesDedicatedWallet$", "-test.v")
 	run.Env = []string{"BITDX_BI2X_HELD_CANCEL_PROBE_DIR=" + tmp}
-	if output, e := run.CombinedOutput(); e != nil {
-		t.Fatalf("actual BI2X matcher held cancel %s: %v %s", phase, e, output)
+	var out bytes.Buffer
+	run.Stdout = &out
+	run.Stderr = &out
+	if e := run.Start(); e != nil {
+		t.Fatal(e)
+	}
+	finished := make(chan error, 1)
+	go func() { finished <- run.Wait() }()
+	done := false
+	defer func() {
+		if !done {
+			_ = run.Process.Kill()
+			<-finished
+		}
+	}()
+	if !cold {
+		// This is a fixture-only signal, not a request or approval input.
+		// The wallet owner has independently precomputed the exact consent.
+		await := func(path, expected string) {
+			t.Helper()
+			timer := time.NewTicker(15 * time.Millisecond)
+			defer timer.Stop()
+			for {
+				if info, e := os.Lstat(path); e == nil {
+					if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+						t.Fatal("invalid native rendezvous marker")
+					}
+					data, e := os.ReadFile(path)
+					if e != nil || string(data) != expected {
+						t.Fatal("invalid native rendezvous payload")
+					}
+					return
+				} else if !errors.Is(e, os.ErrNotExist) {
+					t.Fatal(e)
+				}
+				select {
+				case e := <-finished:
+					done = true
+					t.Fatalf("matcher left before native fixture handoff: %v %s", e, out.Bytes())
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for independent native cancel fixture")
+				case <-timer.C:
+				}
+			}
+		}
+		await(filepath.Join(tmp, "matcher-recovered"), "BI2X_MATCHER_RECOVERED_V1\n")
+		if e := os.WriteFile(filepath.Join(root, "fixture-matcher-recovered"), []byte("BI2X_MATCHER_RECOVERED_V1\n"), 0600); e != nil {
+			t.Fatal(e)
+		}
+		await(filepath.Join(root, "fixture-cancel-approved"), "BI2X_CANCEL_APPROVED_V1\n")
+		write("cancel-approved", []byte("BI2X_CANCEL_APPROVED_V1\n"))
+	}
+	e = <-finished
+	done = true
+	if e != nil {
+		t.Fatalf("actual BI2X matcher held cancel %s: %v %s", phase, e, out.Bytes())
 	} else {
-		t.Logf("%s", output)
+		t.Logf("%s", out.Bytes())
 	}
 	return true
 }

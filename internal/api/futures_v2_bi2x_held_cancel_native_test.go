@@ -162,14 +162,17 @@ func TestNativeBI2XSharedHeldPrivateCancel(t *testing.T) {
 	wrong := f.Input
 	wrong.Command.Symbol = "BTC-BI2XUSD"
 	call(BI2XHeldOwnedCancelExecutePath, f.ID.Generation, "", wrong, 403)
-	read := call(BI2XHeldOwnedCancelResolvePath, f.ID.Generation, "", f.Input, 200)
-	if f.ExpectReplay {
-		if !read.Receipt.Replayed || read.ReleasedRaw != 20_000_000 {
-			t.Fatal("cold resolution lost canonical cancellation receipt")
+	if f.ExpectReplay || os.Getenv("BITDX_BI2X_HELD_CANCEL_MATCHER_PROBE") == "" {
+		read := call(BI2XHeldOwnedCancelResolvePath, f.ID.Generation, "", f.Input, 200)
+		if f.ExpectReplay {
+			if !read.Receipt.Replayed || read.ReleasedRaw != 20_000_000 {
+				t.Fatal("cold resolution lost canonical cancellation receipt")
+			}
+		} else if read.Receipt.Kind != "" || read.ReleasedRaw != 0 || read.OpenHoldBeforeRaw != 20_000_000 || read.PositionHoldBeforeRaw != 20_000_000 {
+			t.Fatal("first resolution mutated or misstated the partially filled order", read)
 		}
-	} else if read.Receipt.Kind != "" || read.ReleasedRaw != 0 || read.OpenHoldBeforeRaw != 20_000_000 || read.PositionHoldBeforeRaw != 20_000_000 {
-		t.Fatal("first resolution mutated or misstated the partially filled order", read)
 	}
+
 	// The optional native matcher must use the actual separate private TLS
 	// listeners; when supplied it performs the first commit in the warm run.
 	expectedReplay := f.ExpectReplay

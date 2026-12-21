@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	w "github.com/dex/dex-backend/internal/futuresv2wire"
 	"github.com/jackc/pgx/v5"
@@ -62,25 +63,35 @@ func runNativeBI2XHeldOwnedCancel(t *testing.T, ctx context.Context, admin *pgxp
 	}
 	wire, _ := json.Marshal(input.Command)
 	d := sha256.Sum256(wire)
-	tx, e := admin.Begin(ctx)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer tx.Rollback(ctx)
-	if _, e = tx.Exec(ctx, `INSERT INTO bitdx_v2_authority.ordinary_hold_intents_v1(effect_id,release_ref,release_epoch,symbol,user_id,order_id,
+	withMatcher := os.Getenv("BITDX_BI2X_HELD_CANCEL_MATCHER_PROBE") != ""
+	stage := func() error {
+		tx, e := admin.Begin(ctx)
+		if e != nil {
+			return e
+		}
+		defer tx.Rollback(ctx)
+		if _, e = tx.Exec(ctx, `INSERT INTO bitdx_v2_authority.ordinary_hold_intents_v1(effect_id,release_ref,release_epoch,symbol,user_id,order_id,
 	  action,expected_version,command_digest,expires_at,source_ref) VALUES($1,$2,$3,$4,$5,$6,'cancel',$7,$8,clock_timestamp()+interval '90 seconds',
     'fixture-independent-bi2x-cancel-source')`, input.Command.EffectID, id.ReleaseRef, id.ReleaseEpoch, id.Symbol, order.Account, order.ID, version, d[:]); e != nil {
-		t.Fatal(e)
-	}
-	if _, e = tx.Exec(ctx, `INSERT INTO bitdx_v2_authority.ordinary_owned_cancel_approvals_v1
+			return e
+		}
+		if _, e = tx.Exec(ctx, `INSERT INTO bitdx_v2_authority.ordinary_owned_cancel_approvals_v1
     VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'fixture-bi2x-owner-approval','fixture-bi2x-exact-consent',
     clock_timestamp()-interval '1 second',clock_timestamp()+interval '90 seconds',NULL)`, intent, c[:], input.Command.EffectID,
-		id.ReleaseRef, id.ReleaseEpoch, id.Symbol, order.ID, order.Account, version, d[:]); e != nil {
-		t.Fatal(e)
+			id.ReleaseRef, id.ReleaseEpoch, id.Symbol, order.ID, order.Account, version, d[:]); e != nil {
+			return e
+		}
+		if e = tx.Commit(ctx); e != nil {
+			return e
+		}
+		return nil
 	}
-	if e = tx.Commit(ctx); e != nil {
-		t.Fatal(e)
+	if !withMatcher {
+		if e := stage(); e != nil {
+			t.Fatal("independent native fixture could not stage consent", e)
+		}
 	}
+
 	wrong := makeRequest("fixture-bi2x-taker", version)
 	if _, e := r.Apply(ctx, id, wrong); !errors.Is(e, ErrStandardV2WriteConflict) {
 		t.Fatal("reader accepted wrong owner", e)
@@ -115,11 +126,14 @@ func runNativeBI2XHeldOwnedCancel(t *testing.T, ctx context.Context, admin *pgxp
 		t.Fatal("standard SQL resolver could read BI2X", e)
 	}
 	txx.Rollback(ctx)
-	pending, e := r.Apply(ctx, id, input)
-	if e != nil || pending.Receipt != (w.Receipt{}) || pending.ReleasedRaw != 0 || pending.OpenHoldBeforeRaw != 20_000_000 ||
-		pending.FilledBeforeRaw != 100_000_000 || pending.PositionHoldBeforeRaw != 20_000_000 {
-		t.Fatal("resolve changed money or incorrect original remainder", pending, e)
+	if !withMatcher {
+		pending, e := r.Apply(ctx, id, input)
+		if e != nil || pending.Receipt != (w.Receipt{}) || pending.ReleasedRaw != 0 || pending.OpenHoldBeforeRaw != 20_000_000 ||
+			pending.FilledBeforeRaw != 100_000_000 || pending.PositionHoldBeforeRaw != 20_000_000 {
+			t.Fatal("resolve changed money or incorrect original remainder", pending, e)
+		}
 	}
+
 	nativeHTTP := func(pins BI2XHeldCancelPins, expectReplay bool) {
 		t.Helper()
 		probe := filepath.Join(work, "bi2x-shared-https-probe")
@@ -137,7 +151,56 @@ func runNativeBI2XHeldOwnedCancel(t *testing.T, ctx context.Context, admin *pgxp
 			t.Fatal("failed writing owned isolated cancellation input", err)
 		}
 		run := exec.CommandContext(ctx, probe, "-test.run", "^TestNativeBI2XSharedHeldPrivateCancel$", "-test.v")
-		if out, err := run.CombinedOutput(); err != nil {
+		// Existing durable rules reject fresh recovery once an unexecuted
+		// hold intent exists. In matcher rehearsal independently stage
+		// the exact synthetic consent only after its signed recovery.
+		wait, stop := context.WithCancel(ctx)
+		defer stop()
+		owner := make(chan error, 1)
+		if withMatcher && !expectReplay {
+			go func() {
+				marker := filepath.Join(work, "fixture-matcher-recovered")
+				ticker := time.NewTicker(15 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					if info, e := os.Lstat(marker); e == nil {
+						if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+							owner <- errors.New("invalid fixture matcher-ready marker")
+							return
+						}
+						b, e := os.ReadFile(marker)
+						if e != nil || string(b) != "BI2X_MATCHER_RECOVERED_V1\n" {
+							owner <- errors.New("mismatched fixture matcher-ready marker")
+							return
+						}
+						if e = stage(); e != nil {
+							owner <- e
+							return
+						}
+						owner <- os.WriteFile(filepath.Join(work, "fixture-cancel-approved"), []byte("BI2X_CANCEL_APPROVED_V1\n"), 0600)
+						return
+					} else if !os.IsNotExist(e) {
+						owner <- e
+						return
+					}
+					select {
+					case <-wait.Done():
+						owner <- wait.Err()
+						return
+					case <-ticker.C:
+					}
+				}
+			}()
+		} else {
+			owner <- nil
+		}
+		out, err := run.CombinedOutput()
+		stop()
+		authorityErr := <-owner
+		if err == nil && authorityErr != nil {
+			t.Fatal("independent cancelled approval fixture did not finish", authorityErr)
+		}
+		if err != nil {
 			t.Fatalf("held private BI2X cancellation transport failed: %v %s", err, out)
 		} else {
 			t.Logf("%s", out)
