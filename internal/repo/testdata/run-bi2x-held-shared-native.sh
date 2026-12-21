@@ -161,6 +161,10 @@ GRANT EXECUTE ON FUNCTION bitdx_v2_authority.propose_ordinary_partial_projection
 SQL
  export DEX_BI2X_PARTIAL_PREVIEW_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_partial_previewer password=$preview sslmode=verify-full sslrootcert=$work/server.crt"
 fi
+if [ "${BITDX_BI2X_PARTIAL_POSTED_AUDIT_NATIVE:-0}" = 1 ]; then
+ [ "${BITDX_BI2X_HELD_PARTIAL_PREVIEW_NATIVE:-0}" = 1 ] || exit 2
+ psql -f internal/repo/sql/futures_v2_ordinary_partial_posted_audit_v2.sql
+fi
 if [ "${BITDX_BI2X_HELD_PUBLICATION_NATIVE:-0}" = 1 ]; then
  [ "${BITDX_BI2X_HELD_CLOSE_NATIVE:-0}" = 1 ] || exit 2
  psql -f internal/repo/sql/futures_v2_ordinary_publication_journal_v1.sql
@@ -241,4 +245,7 @@ else
  go test -race -c -o "$work/bi2x-shared-https-probe" ./internal/api
  chmod 700 "$work/bi2x-shared-https-probe"
  go test -race -count=1 ./internal/repo -run '^TestNativeBI2XHeldSharedCanonicalLedger$' -v
+fi
+if [ "${BITDX_BI2X_PARTIAL_POSTED_AUDIT_NATIVE:-0}" = 1 ]; then
+ psql -f internal/repo/testdata/bi2x_partial_posted_audit_native.sql
 fi
