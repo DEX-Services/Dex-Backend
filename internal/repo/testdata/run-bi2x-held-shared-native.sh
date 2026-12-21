@@ -193,6 +193,22 @@ GRANT EXECUTE ON FUNCTION bitdx_v2_authority.inspect_ordinary_bi2x_resting_v1(js
 SQL
  export DEX_BI2X_HELD_OPENING_INSPECTOR_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_opening_inspector password=$scout sslmode=verify-full sslrootcert=$work/server.crt"
 fi
+if [ "${BITDX_BI2X_ATOMIC_RESTING_NATIVE:-0}" = 1 ]; then
+ [ "${BITDX_BI2X_RESTING_INSPECTION_NATIVE:-0}" = 1 ] || exit 2
+ psql -f internal/repo/sql/futures_v2_ordinary_owned_cancel_transport_v1.sql
+ psql -f internal/repo/sql/futures_v2_ordinary_bi2x_held_cancel_v1.sql
+ psql -f internal/repo/sql/futures_v2_ordinary_approved_paired_close_v1.sql
+ psql -f internal/repo/sql/futures_v2_ordinary_bi2x_held_close_v1.sql
+ psql -f internal/repo/sql/futures_v2_ordinary_bi2x_atomic_resting_v1.sql
+ atomicpass=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+ psql -v atomicpass="$atomicpass" <<'SQL'
+CREATE ROLE bitdx_futures_v2_bi2x_atomic_resting LOGIN PASSWORD :'atomicpass';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_bi2x_atomic_resting;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.place_ordinary_bi2x_atomic_resting_v1(jsonb,text,bytea,bytea,bytea,bytea,bytea,bytea)
+ TO bitdx_futures_v2_bi2x_atomic_resting;
+SQL
+ export DEX_BI2X_HELD_ATOMIC_RESTING_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_atomic_resting password=$atomicpass sslmode=verify-full sslrootcert=$work/server.crt"
+fi
 export BITDX_BI2X_SHARED_NATIVE=1
 export DEX_BI2X_SHARED_OWNER_DSN="host=$work port=$port dbname=$dbname user=bitdx_fixture_owner sslmode=disable"
 export DEX_BI2X_SHARED_WRITER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_held_writer password=$writerpass sslmode=verify-full sslrootcert=$work/server.crt"

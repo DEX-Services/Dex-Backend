@@ -364,6 +364,7 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 			return v
 		}
 		financeBefore := checkAudit()
+		stageInputs := make(map[string]input)
 		stage := func(tag, side string, px int64, delta time.Duration, badSignature bool, wrongSnap bool) BI2XHeldOpeningInspectionRequest {
 			t.Helper()
 			a, lane := issue("fixture-bi2x-inspect-"+tag, "inspect-"+tag, side, 100000000, 100000000, px)
@@ -393,6 +394,7 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 			is := ed25519.Sign(intentSecret, bi2xOpeningEvidenceMessage("resting-intent", ib))
 			do(`INSERT INTO bitdx_v2_authority.ordinary_bi2x_resting_inspection_reviews_v1 VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8)`,
 				r.IntentID, a.approval, next, raw, mb, ms, ib, is)
+			stageInputs[r.IntentID] = a
 			return r
 		}
 		okay := stage("safe", "LONG", 9900000000, 0, false, false)
@@ -452,6 +454,176 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 			t.Fatal("read-only BI2X inspection changed canonical finance or stock lanes", financeBefore, got)
 		}
 		t.Log("native held BI2X exact signed mark+intent+current snapshot review-only ready; equality crossing, forged/expired mark and changed head denied; zero new holds/fills/receipts")
+		if os.Getenv("BITDX_BI2X_ATOMIC_RESTING_NATIVE") == "1" {
+			authorityPub, authorityKey, e := ed25519.GenerateKey(rand.Reader)
+			if e != nil {
+				t.Fatal(e)
+			}
+			pin := BI2XHeldAtomicRestingPins{BI2XHeldOpeningInspectionPins: inspectorPins, PlacementSignerDigest: bi2xInspectionSHA(authorityPub), PlacementSigner: authorityPub}
+			dsn := os.Getenv("DEX_BI2X_HELD_ATOMIC_RESTING_DSN")
+			atomic, e := NewBI2XHeldAtomicResting(ctx, dsn, pin)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer atomic.Close()
+			if _, e := NewBI2XHeldAtomicResting(ctx, os.Getenv("DEX_BI2X_SHARED_WRITER_DSN"), pin); !errors.Is(e, ErrStandardV2WriteInvalid) {
+				t.Fatal("regular BI2X writer role admitted", e)
+			}
+			type packet struct {
+				r        BI2XHeldOpeningInspectionRequest
+				a        BI2XHeldAtomicRestingAuthority
+				sig, cmd []byte
+				ticket   [32]byte
+			}
+			stagePermit := func(r BI2XHeldOpeningInspectionRequest, observe, expires int64, persist bool) packet {
+				t.Helper()
+				input := stageInputs[r.IntentID]
+				markBytes, _ := hex.DecodeString(r.MarkDigest)
+				candidateBytes, _ := hex.DecodeString(r.CandidateDigest)
+				rc := sha256.Sum256(input.payload)
+				a := BI2XHeldAtomicRestingAuthority{
+					Version: 1, Purpose: "BI2X_HELD_RESTING_ATOMIC_PLACE_V1", PolicyRef: "independent-synthetic-wallet-policy",
+					ApprovalID: input.approval, IntentID: r.IntentID, Account: r.Account, ClientID: r.ClientID, Release: rel, Writer: writerID,
+					Checkpoint: r.CheckpointRef, CandidateDigest: r.CandidateDigest, ReserveDigest: hex.EncodeToString(rc[:]), MarkDigest: r.MarkDigest,
+					ReleaseEpoch: int64(ep), WriterGeneration: int64(gen), CheckpointSequence: r.CheckpointSequence, ObservedMillis: observe, ExpiresMillis: expires,
+				}
+				signed := ed25519.Sign(authorityKey, a.SigningBytes())
+				o := packet{r: r, a: a, sig: signed, cmd: input.payload, ticket: [32]byte(input.gate)}
+				d := a.Digest(signed)
+				if persist {
+					do("INSERT INTO bitdx_v2_authority.ordinary_bi2x_atomic_resting_permits_v1 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)", r.IntentID, a.ApprovalID, d[:], rc[:], markBytes, candidateBytes, a.PolicyRef, observe, expires)
+				}
+				return o
+			}
+			times := func(r BI2XHeldOpeningInspectionRequest) (int64, int64) {
+				t.Helper()
+				var o int64
+				e := admin.QueryRow(ctx, "SELECT (convert_from(native_mark,'UTF8')::jsonb->>'ObservedMillis')::bigint FROM bitdx_v2_authority.ordinary_bi2x_resting_inspection_reviews_v1 WHERE intent_id=$1", r.IntentID).Scan(&o)
+				if e != nil {
+					t.Fatal(e)
+				}
+				return o, o + 3800
+			}
+			place := func(p packet) (BI2XHeldOpeningInspectionReply, error) {
+				return atomic.Place(ctx, id, p.r, p.a, p.sig, p.ticket, p.cmd)
+			}
+			negative := func(p packet, reason string) {
+				t.Helper()
+				if _, e := place(p); !errors.Is(e, ErrStandardV2WriteConflict) {
+					t.Fatalf("%s did not fail closed: %v", reason, e)
+				}
+			}
+			r := stage("atomic-only-read", "LONG", 9900000000, 0, false, false)
+			o, v := times(r)
+			negative(stagePermit(r, o, v, false), "PREPARE_ONLY review, no scoped wallet decision")
+			r = stage("atomic-equality", "SHORT", 10000000000, 0, false, false)
+			o, v = times(r)
+			negative(stagePermit(r, o, v, true), "opposite equality cross")
+			r = stage("atomic-expired", "LONG", 9900000000, -5*time.Second, false, false)
+			o, v = times(r)
+			negative(stagePermit(r, o, v, true), "expired signed mark")
+			if got := checkAudit(); got != financeBefore {
+				t.Fatalf("denied atomic scope changed custody: %s -> %s", financeBefore, got)
+			}
+
+			// Each of these opposite orders is non-crossing against the original
+			// signed checkpoint. Once one wins, the second must see stale head or
+			// fail the native serialization/cross gate. Never two reservations.
+			x1 := stage("atomic-race-long", "LONG", 11000000000, 0, false, false)
+			o, v = times(x1)
+			p1 := stagePermit(x1, o, v, true)
+			x2 := stage("atomic-race-short", "SHORT", 11000000000, 0, false, false)
+			o, v = times(x2)
+			p2 := stagePermit(x2, o, v, true)
+			for _, p := range []packet{p1, p2} {
+				scout, e := i.Inspect(ctx, id, p.r)
+				if e != nil || scout.State != "ready" {
+					t.Fatal("contender not independently signed against the original PG book", e)
+				}
+			}
+			broken := p1
+			broken.sig = append([]byte(nil), p1.sig...)
+			broken.sig[0] ^= 1
+			negative(broken, "forged mutation permission")
+			broken = p1
+			broken.r.Account = "wrong-wallet"
+			broken.r.OrderID = ownedOrderHex(id.Symbol, rel, broken.r.Account, broken.r.ClientID)
+			broken.r.CandidateDigest = broken.r.Digest()
+			negative(broken, "wrong authenticated owner")
+			var result struct {
+				out   BI2XHeldOpeningInspectionReply
+				which packet
+			}
+			var blocked packet
+			type completion struct {
+				p packet
+				r BI2XHeldOpeningInspectionReply
+				e error
+			}
+			ready := make(chan struct{})
+			done := make(chan completion, 2)
+			for _, p := range []packet{p1, p2} {
+				go func(p packet) { <-ready; reply, problem := place(p); done <- completion{p, reply, problem} }(p)
+			}
+			close(ready)
+			for range 2 {
+				c := <-done
+				if c.e == nil {
+					if result.which.r.IntentID != "" || c.r.State != "committed" || c.r.OrderVersion != 1 || c.r.FilledRaw != 0 {
+						t.Fatal("two commits or wrong canonical result")
+					}
+					result.out = c.r
+					result.which = c.p
+				} else {
+					if !errors.Is(c.e, ErrStandardV2WriteConflict) {
+						t.Fatal("competing attempt not classified", c.e)
+					}
+					blocked = c.p
+				}
+			}
+			if result.which.r.IntentID == "" || blocked.r.IntentID == "" {
+				t.Fatal("expected exact one winner")
+			}
+			negative(blocked, "old head after winner")
+			replay, e := place(result.which)
+			if e != nil || replay != result.out {
+				t.Fatal("atomic exact result replay changed", e)
+			}
+
+			slot := func() {
+				t.Helper()
+				var n, receipts, orders, available, held, fills, stock int64
+				e := admin.QueryRow(ctx, "SELECT (SELECT count(*) FROM bitdx_v2_authority.ordinary_bi2x_atomic_resting_audit_v1), (SELECT count(*) FROM bitdx_v2_authority.ordinary_hold_receipts_v1 WHERE order_id=$1), (SELECT count(*) FROM bitdx_v2_authority.ordinary_owned_place_outcomes_v1 WHERE order_id=$1 AND outcome='RESTING'), (SELECT \"BI2XUSD\" FROM public.user_balances WHERE user_id=$2), (SELECT \"BI2XUSD_locked\" FROM public.user_balances WHERE user_id=$2), (SELECT count(*) FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1 WHERE symbol='BI2X-BI2XUSD'), (SELECT \"BI2XUSD_locked\" FROM public.user_balances WHERE user_id=$3)", result.which.r.OrderID, result.which.r.Account, blocked.r.Account).Scan(&n, &receipts, &orders, &available, &held, &fills, &stock)
+				if e != nil || n != 1 || receipts != 1 || orders != 1 || available != 100000000 || held != 22000000 || fills != 1 || stock != 0 || prior() != before {
+					t.Fatalf("canonical audit, wallet, or unchanged stock custody differ: %v / %d %d %d %d %d %d %d", e, n, receipts, orders, available, held, fills, stock)
+				}
+			}
+			slot()
+			pg := os.Getenv("BITDX_LAB_PG_BIN")
+			if pg == "" {
+				t.Fatal("explicit isolated PG location required for cold verification")
+			}
+			restart := exec.CommandContext(ctx, filepath.Join(pg, "pg_ctl"), "-D", filepath.Join(work, "data"), "-l", filepath.Join(work, "postgres.log"), "-m", "fast", "-w", "restart")
+			if b, e := restart.CombinedOutput(); e != nil {
+				t.Fatalf("disposable PG restart failed: %v %s", e, b)
+			}
+			atomic.pool.Reset()
+			admin.Reset()
+			cold, e := place(result.which)
+			if e != nil || cold != result.out {
+				t.Fatal("cold atomic outcome does not match", e)
+			}
+			slot()
+			deny := link(parse("DEX_BI2X_HELD_ATOMIC_RESTING_DSN", BI2XHeldAtomicRestingRole, false))
+			_, e = deny.Exec(ctx, "UPDATE bitdx_v2_authority.ordinary_bi2x_atomic_resting_permits_v1 SET policy_ref=policy_ref")
+			checkNegative(e, "42501")
+			_, e = deny.Exec(ctx, "SELECT bitdx_v2_authority.dispatch_ordinary_bi2x_held_v1(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)")
+			checkNegative(e, "42501")
+			do("UPDATE bitdx_v2_authority.ordinary_bi2x_held_approvals_v1 SET revoked=true WHERE symbol='BI2X-BI2XUSD'")
+			negative(result.which, "revoked same writer refuses even terminal confirmation")
+			slot()
+			t.Log("ATOMIC_BI2X_NATIVE_PASS: two approved contenders on one signed head; one RESTING reserve and audit, no fill; same cold result, wrong owner/equal cross/stale/revoked denied")
+		}
 		return
 	}
 	stockAfter, e := stockReader.Read(ctx, btc, btcReq)
