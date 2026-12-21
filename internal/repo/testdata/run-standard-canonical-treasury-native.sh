@@ -179,6 +179,17 @@ INSERT INTO bitdx_v2_authority.ordinary_gateway_issuer_grants_v1
   clock_timestamp()+interval '5 minutes');
 SQL
   export DEX_CANONICAL_GATEWAY_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_gateway_issuer password=$issuerpass sslmode=verify-full sslrootcert=$work/server.crt"
+  if [ "${BITDX_NATIVE_OPENING_RESOLVER_HTTP:-0}" = 1 ]; then
+   psql -f internal/repo/sql/futures_v2_ordinary_opening_ticket_resolver_v1.sql
+   resolverpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+   psql -v resolverpass="$resolverpass" <<'SQL'
+CREATE ROLE bitdx_futures_v2_opening_resolver LOGIN PASSWORD :'resolverpass';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_opening_resolver;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.resolve_ordinary_opening_ticket_v1(text,bigint,text,bigint,text,bytea,bytea,text,text,text,bigint,bigint,bigint)
+ TO bitdx_futures_v2_opening_resolver;
+SQL
+   export DEX_CANONICAL_OPENING_RESOLVER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_opening_resolver password=$resolverpass sslmode=verify-full sslrootcert=$work/server.crt"
+  fi
  fi
  BITDX_NATIVE_STANDARD_OWNED_HTTP=1 go test -race -count=1 ./internal/api -run '^TestNativeCanonicalFuturesV2OwnedTransport$' -v
  if [ "${BITDX_NATIVE_COMBINED_GATEWAY_KAFKA:-0}" = 1 ]; then

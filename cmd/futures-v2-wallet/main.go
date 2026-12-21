@@ -54,6 +54,11 @@ type ownedAuthorityConfig struct {
 	DatabaseDSNFile string `json:"databaseDSNFile"`
 }
 
+type openingResolverConfig struct {
+	Enabled         bool   `json:"enabled"`
+	DatabaseDSNFile string `json:"databaseDSNFile"`
+}
+
 type publicationConfig struct {
 	Enabled         bool                             `json:"enabled"`
 	DatabaseDSNFile string                           `json:"databaseDSNFile"`
@@ -61,21 +66,22 @@ type publicationConfig struct {
 }
 
 type config struct {
-	Version                int                   `json:"version"`
-	Enabled                bool                  `json:"enabled"`
-	Listen                 string                `json:"listen"`
-	ServerName             string                `json:"serverName"`
-	ServerURI              string                `json:"serverURI"`
-	CertificateFile        string                `json:"certificateFile"`
-	PrivateKeyFile         string                `json:"privateKeyFile"`
-	ServerCAFile           string                `json:"serverCAFile"`
-	ClientCAFile           string                `json:"clientCAFile"`
-	DatabaseDSNFile        string                `json:"databaseDSNFile"`
-	OwnedOpeningSettlement bool                  `json:"ownedOpeningSettlement,omitempty"`
-	Grants                 []grantConfig         `json:"grants"`
-	Recovery               *recoveryConfig       `json:"recovery,omitempty"`
-	OwnedAuthority         *ownedAuthorityConfig `json:"ownedAuthority,omitempty"`
-	Publication            *publicationConfig    `json:"publication,omitempty"`
+	Version                int                    `json:"version"`
+	Enabled                bool                   `json:"enabled"`
+	Listen                 string                 `json:"listen"`
+	ServerName             string                 `json:"serverName"`
+	ServerURI              string                 `json:"serverURI"`
+	CertificateFile        string                 `json:"certificateFile"`
+	PrivateKeyFile         string                 `json:"privateKeyFile"`
+	ServerCAFile           string                 `json:"serverCAFile"`
+	ClientCAFile           string                 `json:"clientCAFile"`
+	DatabaseDSNFile        string                 `json:"databaseDSNFile"`
+	OwnedOpeningSettlement bool                   `json:"ownedOpeningSettlement,omitempty"`
+	Grants                 []grantConfig          `json:"grants"`
+	Recovery               *recoveryConfig        `json:"recovery,omitempty"`
+	OwnedAuthority         *ownedAuthorityConfig  `json:"ownedAuthority,omitempty"`
+	OpeningResolver        *openingResolverConfig `json:"openingResolver,omitempty"`
+	Publication            *publicationConfig     `json:"publication,omitempty"`
 }
 
 func main() {
@@ -127,6 +133,17 @@ func run(ctx context.Context, args []string, status io.Writer) error {
 		defer client.Close()
 		mux := http.NewServeMux()
 		mux.Handle(api.StandardFuturesV2OwnedPath, endpoint)
+		mux.Handle("/", handler)
+		handler = mux
+	}
+	if cfg.OpeningResolver != nil && cfg.OpeningResolver.Enabled {
+		reader, endpoint, err := prepareOpeningResolver(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		mux := http.NewServeMux()
+		mux.Handle(api.StandardFuturesV2OpeningResolvePath, endpoint)
 		mux.Handle("/", handler)
 		handler = mux
 	}
@@ -359,6 +376,38 @@ func preparePublication(ctx context.Context, cfg config) (*repo.StandardV2Public
 		return nil, nil, bad
 	}
 	return client, h, nil
+}
+
+func prepareOpeningResolver(ctx context.Context, cfg config) (*repo.StandardV2OpeningResolver, http.Handler, error) {
+	incomplete := errors.New("Futures V2 private opening proof resolver authority is invalid")
+	if cfg.OwnedAuthority == nil || !cfg.OwnedAuthority.Enabled || cfg.Recovery == nil || !cfg.Recovery.Enabled {
+		return nil, nil, incomplete
+	}
+	dsn, e := databaseDSNForRole(cfg.OpeningResolver.DatabaseDSNFile, repo.StandardV2OpeningResolverRole)
+	if e != nil {
+		return nil, nil, incomplete
+	}
+	var symbols []string
+	var grants []api.StandardV2SettlementEndpointGrant
+	for _, g := range cfg.Grants {
+		symbols = append(symbols, g.Contract)
+		grants = append(grants, api.StandardV2SettlementEndpointGrant(g))
+	}
+	sort.Strings(symbols)
+	r, e := repo.NewStandardV2OpeningResolver(ctx, dsn, repo.StandardV2WriteScope{ReleaseRef: cfg.Grants[0].ReleaseRef, Epoch: cfg.Grants[0].ReleaseEpoch, SymbolsCSV: strings.Join(symbols, ",")})
+	if e != nil {
+		return nil, nil, incomplete
+	}
+	if e = r.Check(ctx); e != nil {
+		r.Close()
+		return nil, nil, incomplete
+	}
+	h, e := api.NewStandardV2OpeningResolverEndpoint(grants, r.Resolve)
+	if e != nil {
+		r.Close()
+		return nil, nil, incomplete
+	}
+	return r, h, nil
 }
 
 func prepareOwnedAuthority(ctx context.Context, cfg config) (*repo.StandardV2OwnedAuthorityClient, http.Handler, error) {

@@ -182,3 +182,36 @@ and recovery. The public backend does not open any new matcher transport,
 credential fallback or live transfer during this wiring. Do not set the held
 mode on a live market without the release cutover decision and verified
 existing-order reconciliation.
+
+### Private matcher opening-ticket resolution
+
+The optional private wallet configuration openingResolver object contains
+enabled and databaseDSNFile. It is off by default and also requires the owned
+authority and canonical recovery modules. The wallet adds a separate private
+mTLS POST /internal/v2/futures/owned-order/resolve route; the public backend
+never serves it. The dedicated verify-full TLS PostgreSQL role
+bitdx_futures_v2_opening_resolver gets only schema usage and exact function
+execute for resolve_ordinary_opening_ticket_v1. No role, grant or approval is
+created in the candidate migration itself.
+
+Send canonical JSON fields in order: symbol, account, clientId, side
+(LONG/SHORT), limitPriceRaw, qtyRaw, leverage. Headers are the approved
+matcher X-BitDx-Writer, X-BitDx-Writer-Epoch (generation, not release),
+X-BitDx-Lease-Token and X-BitDx-Gateway-Ticket. The pinned release/epoch and
+private caller URI come from the configured transport rather than browser
+claims. Only digest values for lease and ticket reach PostgreSQL. The
+resolver validates exact already-issued approval and consent, current writer,
+latest checkpoint and issuer grant and exact normalized account terms,
+then returns the original command as JSON base64 bytes plus command digest
+and expiry, with the pinned exact release/order/approval metadata.
+It cannot issue, modify or execute anything. Admission still must recheck
+current consent and writer at its own transaction commit.
+
+The disposable signed native owned gateway harness adds
+BITDX_NATIVE_OPENING_RESOLVER_HTTP=1. It exercises actual client certificates
+and a separate restricted PostgreSQL connection. Independent issuance yields
+the exact command before any holds exist; forged or absent ticket, wrong
+mTLS identity, altered order terms, wrong writer lease and over-broad SQL
+grants fail. Later terminal consent revocation fails under the still-current
+writer. This is opening proof only, not cancellation or reduce-only proof,
+normal backend routing, production startup evidence or deployment.

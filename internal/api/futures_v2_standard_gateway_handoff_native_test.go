@@ -289,6 +289,10 @@ func nativeGatewayOwnedRoute(t *testing.T, admin *pgxpool.Pool, owned http.Handl
 	mux := http.NewServeMux()
 	mux.Handle(StandardFuturesV2SettlementPath, settle)
 	mux.Handle(StandardFuturesV2OwnedPath, owned)
+	if os.Getenv("BITDX_NATIVE_OPENING_RESOLVER_HTTP") == "1" {
+		mux.Handle(StandardFuturesV2OpeningResolvePath, nativeOpeningResolverEndpoint(t, admin, g))
+	}
+
 	mux.HandleFunc("/internal/v2/futures/fixture-current-writer", func(out http.ResponseWriter, r *http.Request) {
 		uri, ok := verifiedSettlementClientURI(r)
 		if !ok || uri != g.ClientURI || len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("Origin")) != 0 || len(r.Header.Values("Cookie")) != 0 {

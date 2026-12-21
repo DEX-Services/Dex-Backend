@@ -169,6 +169,9 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	if e := admin.QueryRow(ctx, `SELECT count(*) FROM bitdx_v2_authority.ordinary_hold_receipts_v1`).Scan(&count); e != nil || count != 0 {
 		t.Fatalf("denied owner transport altered funds/receipts: %d %v", count, e)
 	}
+	if os.Getenv("BITDX_NATIVE_OPENING_RESOLVER_HTTP") == "1" {
+		nativeCheckOpeningResolver(t, ctx, admin, srv, client, other, otherClient, maker, tkt(maker.ApprovalID), writer, token, gen, true)
+	}
 	fresh := use(srv, client, maker, tkt(maker.ApprovalID), gen, nil, 200)
 	retry := use(srv, client, maker, tkt(maker.ApprovalID), gen, nil, 200)
 	makerDigest := sha256.Sum256(maker.Payload)
@@ -382,6 +385,9 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 		defer postCancel.Close()
 		authority = postCancel
 		restarted, restartedClient = server(uri)
+	}
+	if os.Getenv("BITDX_NATIVE_OPENING_RESOLVER_HTTP") == "1" {
+		nativeCheckOpeningResolver(t, ctx, admin, restarted, restartedClient, nil, nil, maker, tkt(maker.ApprovalID), writer, nextToken, gen+1, false)
 	}
 	if _, e = admin.Exec(ctx, `UPDATE bitdx_v2_authority.ordinary_hold_leases_v1 SET active=false WHERE symbol=$1`, symbol); e != nil {
 		t.Fatal(e)
