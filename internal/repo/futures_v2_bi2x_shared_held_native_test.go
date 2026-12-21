@@ -207,9 +207,10 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 		}
 		return got, tx.Commit(ctx)
 	}
+	activeCheckpoint := anchor
 	expect := func(a input) StandardV2OwnedReply {
 		t.Helper()
-		raw, e := call(id.Symbol, anchor, runtime[:], a)
+		raw, e := call(id.Symbol, activeCheckpoint, runtime[:], a)
 		if e != nil {
 			t.Fatal(a.op, e)
 		}
@@ -257,9 +258,8 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 	  'fixture-bi2x-opening-custody','fixture-bi2x-cash-reconcile','fixture-bi2x-recovery','fixture-bi2x-proc-review',
 	  clock_timestamp()-interval '1 second',clock_timestamp()+interval '5 minutes',true,true,true,true,true,true,true)`, rel, ep, id.Symbol)
 
-	issue := func(acct, client, side string, qty, cash int64) (input, ownedTransportLeg) {
+	issue := func(acct, client, side string, qty, cash, px int64) (input, ownedTransportLeg) {
 		t.Helper()
-		const px = 10_000_000_000
 		const leverage = 5
 		const policyID = "fixture-bi2x-independent-policy"
 		do(`INSERT INTO public.user_balances(user_id,market_type,"BI2XUSD","BI2XUSD_locked") VALUES($1,'FUTURES',$2,0)`, acct, cash)
@@ -267,13 +267,13 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 		oid := ownedOrderHex(id.Symbol, rel, acct, client)
 		ap := "fixture-bi2x-approved-" + client
 		b, _ := json.Marshal(w.Command{Version: 2, Kind: "reserve", EffectID: "reserve-" + oid, Symbol: id.Symbol, PolicyID: policyID, OrderID: oid, UserID: acct,
-			RiskRaw: qty / 5, QtyRaw: qty, LimitPriceRaw: px, MaxPriceRaw: px, Leverage: leverage, Side: side, TimeInForce: "GTC"})
+			RiskRaw: (qty / 100_000_000) * (px / 100_000_000) * 1_000_000 / 5, QtyRaw: qty, LimitPriceRaw: px, MaxPriceRaw: px, Leverage: leverage, Side: side, TimeInForce: "GTC"})
 		d := sha256.Sum256(b)
 		ticket := sha256.Sum256([]byte("fixture independently staged " + ap))
 		do(`INSERT INTO bitdx_v2_authority.ordinary_owned_place_approvals_v1 VALUES
 		 ($1,$2,$3,$4,$5,$6,$7,$8,'fixture-bi2x-independent-gateway','fixture-exact-custody-owner','fixture-alt-policy',
 		  $9,$10,$11,$12,$13,$13,5,50,0,0,0,500000,clock_timestamp()-interval '1 second',clock_timestamp()+interval '3 minutes')`,
-			ap, rel, ep, id.Symbol, anchor, acct, client, ticket[:], d[:], policyID, side, qty, px)
+			ap, rel, ep, id.Symbol, activeCheckpoint, acct, client, ticket[:], d[:], policyID, side, qty, px)
 		dir := "BUY"
 		if side == "SHORT" {
 			dir = "SELL"
@@ -281,9 +281,9 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 		return input{op: "admit", approval: ap, account: acct, client: client, oid: oid, gate: ticket[:], payload: b},
 			ownedTransportLeg{ID: oid, Account: acct, ClientID: client, Side: dir, PriceRaw: px, QtyRaw: qty, Leverage: leverage}
 	}
-	maker, buy := issue("fixture-bi2x-maker", "bi2x-bid", "LONG", 200000000, 100000000)
-	taker, sell := issue("fixture-bi2x-taker", "bi2x-ask", "SHORT", 100000000, 100000000)
-	notFunded, _ := issue("fixture-bi2x-underfunded", "bi2x-poor", "LONG", 100000000, 1)
+	maker, buy := issue("fixture-bi2x-maker", "bi2x-bid", "LONG", 200000000, 100000000, 10_000_000_000)
+	taker, sell := issue("fixture-bi2x-taker", "bi2x-ask", "SHORT", 100000000, 100000000, 10_000_000_000)
+	notFunded, _ := issue("fixture-bi2x-underfunded", "bi2x-poor", "LONG", 100000000, 1, 10_000_000_000)
 	_, e = call(id.Symbol, anchor, runtime[:], notFunded)
 	checkNegative(e, "P8702")
 	if got := expect(maker); got.Receipt == nil {
@@ -396,11 +396,57 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 			t.Fatal("BI2X partial cancellation changed a settled position, old book or outbox", e)
 		}
 	}
+	if os.Getenv("BITDX_BI2X_HELD_CLOSE_NATIVE") == "1" {
+		activeCheckpoint = req.CheckpointRef
+		open := func(tag string, price int64) {
+			t.Helper()
+			ma, b := issue("fixture-bi2x-"+tag+"-long", "bi2x-"+tag+"-bid", "LONG", 100_000_000, 100_000_000, price)
+			tak, s := issue("fixture-bi2x-"+tag+"-short", "bi2x-"+tag+"-ask", "SHORT", 100_000_000, 100_000_000, price)
+			if expect(ma).Receipt == nil || expect(input{op: "seal", account: ma.account, client: ma.client, oid: ma.oid, ver: int64(1)}).Outcome != "RESTING" ||
+				expect(tak).Receipt == nil {
+				t.Fatal("additional fully funded held BI2X pair did not reserve")
+			}
+			c := ownedTransportCandidate{Scope: ownedTransportScope{Symbol: id.Symbol, Release: rel, Writer: writerID, Checkpoint: activeCheckpoint, Epoch: ep},
+				TradeID: "fixture-bi2x-" + tag + "-open", Currency: "BI2XUSD", Buyer: b, Seller: s, MakerOrderID: b.ID, TakerOrderID: s.ID, PriceRaw: price, QtyRaw: 100_000_000,
+				ExecutedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+			data, _ := json.Marshal(c)
+			result := expect(input{op: "prepare", payload: data}).Preparation
+			if result == nil {
+				t.Fatal("prepared exact opening missing")
+			}
+			command, _ := json.Marshal(w.Command{Version: 2, Kind: "execute", Symbol: id.Symbol, EffectID: result.EffectID, EvidenceID: result.EvidenceID})
+			if expect(input{op: "execute", oid: result.EffectID, payload: command}).OpeningConfirmation == nil ||
+				expect(input{op: "seal", account: tak.account, client: tak.client, oid: tak.oid, ver: int64(2)}).Outcome != "FILLED" {
+				t.Fatal("additional BI2X pair not exactly settled")
+			}
+		}
+		open("low", 8_000_000_000)
+		open("high", 14_000_000_000)
+		activeCheckpoint = "fixture-bi2x-preclose-checkpoint"
+		fixtureAnchor(id, activeCheckpoint, 4)
+		const afterClose = "fixture-bi2x-postclose-checkpoint"
+		runNativeBI2XHeldPairedClose(t, ctx, admin, id, activeCheckpoint, pins.RuntimeDigest, work,
+			func() {
+				fixtureAnchor(id, afterClose, 5)
+				req.CheckpointRef, req.MinimumSequence = afterClose, 5
+				fresh = reader(pins)
+				recovered, e := fresh.Read(ctx, id, req)
+				if e != nil || !decodeCanonicalRecovery(recovered.Snapshot, &state) || len(state.Orders) != 0 || len(state.Positions) != 4 || len(state.Outbox) != 4 ||
+					before != prior() {
+					t.Fatal("funded BI2X close changed another book or signed recovery did not reconcile", e)
+				}
+			}, afterClose)
+		// The unfunded prepared close is unresolved; do not mint an empty
+		// snapshot or reopen trading to make a positive check.
+		if _, e := fresh.Read(ctx, id, req); !errors.Is(e, ErrStandardV2WriteConflict) {
+			t.Fatal("unfunded prepared close did not halt recovery", e)
+		}
+	}
 	do(`UPDATE bitdx_v2_authority.ordinary_bi2x_held_approvals_v1 SET revoked=true WHERE symbol=$1`, id.Symbol)
 	if _, e := fresh.Read(ctx, id, req); !errors.Is(e, ErrStandardV2WriteConflict) {
 		t.Fatal("revoked BI2X evidence served", e)
 	}
-	_, e = call(id.Symbol, next, runtime[:], input{op: "confirmOpening", oid: p.EffectID})
+	_, e = call(id.Symbol, req.CheckpointRef, runtime[:], input{op: "confirmOpening", oid: p.EffectID})
 	checkNegative(e, "P8701")
 	t.Log("ten contracts on one canonical demo ledger: held BI2X made one owned fill; without its own prefund BTC cash could not qualify; signed recovery and receipt survive cold restart, other books unchanged")
 }

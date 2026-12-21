@@ -97,6 +97,7 @@ type StandardV2ApprovedCloseAuthority struct {
 	client *standardV2AuthorityClient
 	mode   string
 	key    ed25519.PublicKey
+	held   *BI2XHeldClosePins
 }
 
 func NewStandardV2ApprovedCloseAuthority(ctx context.Context, dsn string, scope StandardV2WriteScope, mode string, key ed25519.PublicKey) (*StandardV2ApprovedCloseAuthority, error) {
@@ -120,6 +121,49 @@ func NewStandardV2ApprovedCloseAuthority(ctx context.Context, dsn string, scope 
 	}
 	return &StandardV2ApprovedCloseAuthority{client: c, mode: mode, key: append(ed25519.PublicKey(nil), key...)}, nil
 }
+
+const (
+	BI2XHeldClosePrepareRole = "bitdx_futures_v2_bi2x_close_preparer"
+	BI2XHeldCloseExecuteRole = "bitdx_futures_v2_bi2x_close_executor"
+	BI2XHeldCloseConfirmRole = "bitdx_futures_v2_bi2x_close_confirmer"
+	bi2xHeldClosePrepareProc = "bitdx_v2_authority.prepare_ordinary_bi2x_held_close_v1(text,bigint,text,bigint,text,bytea,bytea,bytea,bytea,text,bytea,bytea)"
+	bi2xHeldCloseExecuteProc = "bitdx_v2_authority.execute_ordinary_bi2x_held_close_v1(text,bigint,text,bigint,text,bytea,text,bytea,text,bytea,bytea)"
+	bi2xHeldCloseConfirmProc = "bitdx_v2_authority.confirm_ordinary_bi2x_held_close_v1(text,bigint,text,bigint,text,bytea,text,bytea,bytea,text,bytea,bytea)"
+)
+
+type BI2XHeldClosePins struct {
+	HeldOnly                                       bool
+	CheckpointRef, RuntimeDigest, PairSignerDigest string
+}
+
+// Independently authorized held dual position closing only. Does not mount a
+// user route, provide a default fee, admit a signer or provision a role.
+func NewBI2XHeldApprovedCloseAuthority(ctx context.Context, dsn string, scope StandardV2WriteScope, mode string, p BI2XHeldClosePins, key ed25519.PublicKey) (*StandardV2ApprovedCloseAuthority, error) {
+	if !p.HeldOnly || scope.SymbolsCSV != BI2XHeldSymbol || !recoveryID.MatchString(p.CheckpointRef) || !recoveryHex(p.RuntimeDigest) || !recoveryHex(p.PairSignerDigest) {
+		return nil, ErrStandardV2WriteInvalid
+	}
+	var role, proc string
+	switch mode {
+	case "prepare":
+		role, proc = BI2XHeldClosePrepareRole, bi2xHeldClosePrepareProc
+	case "execute":
+		role, proc = BI2XHeldCloseExecuteRole, bi2xHeldCloseExecuteProc
+	case "confirm":
+		role, proc = BI2XHeldCloseConfirmRole, bi2xHeldCloseConfirmProc
+	default:
+		return nil, ErrStandardV2WriteInvalid
+	}
+	h := sha256.Sum256(key)
+	if (mode != "execute" || len(key) > 0) && (len(key) != ed25519.PublicKeySize || bytes.Equal(key, make([]byte, ed25519.PublicKeySize)) || hex.EncodeToString(h[:]) != p.PairSignerDigest) {
+		return nil, ErrStandardV2WriteInvalid
+	}
+	c, e := newStandardV2AuthorityClient(ctx, dsn, scope, role, "bi2x-held-paired-close", proc)
+	if e != nil {
+		return nil, e
+	}
+	return &StandardV2ApprovedCloseAuthority{client: c, mode: mode, key: append(ed25519.PublicKey(nil), key...), held: &p}, nil
+}
+
 func (s *StandardV2ApprovedCloseAuthority) Close() { s.client.pool.Close() }
 func (s *StandardV2ApprovedCloseAuthority) Check(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -135,7 +179,7 @@ func (s *StandardV2ApprovedCloseAuthority) Check(ctx context.Context) error {
 	return nil
 }
 func (s *StandardV2ApprovedCloseAuthority) validIdentity(id StandardV2WriteIdentity, mode string) bool {
-	return s != nil && s.mode == mode && s.client.symbols[id.Symbol] && id.Symbol != "BI2X-BI2XUSD" &&
+	return s != nil && s.mode == mode && s.client.symbols[id.Symbol] && ((id.Symbol == BI2XHeldSymbol) == (s.held != nil)) &&
 		id.ReleaseRef == s.client.release && id.ReleaseEpoch == s.client.epoch && id.Generation > 0 && id.OrderMode == "LIMIT_GTC" &&
 		standardV2WriterID.MatchString(id.WriterID) && standardV2WriterLeaseToken.MatchString(id.LeaseToken)
 }
@@ -192,7 +236,23 @@ func (s *StandardV2ApprovedCloseAuthority) query(ctx context.Context, id Standar
 	defer tx.Rollback(ctx)
 	h := sha256.Sum256([]byte(id.LeaseToken))
 	var raw []byte
-	e = tx.QueryRow(ctx, query, append([]any{id.ReleaseRef, id.ReleaseEpoch, id.Symbol, id.Generation, id.WriterID, h[:]}, args...)...).Scan(&raw)
+	all := append([]any{id.ReleaseRef, id.ReleaseEpoch, id.Symbol, id.Generation, id.WriterID, h[:]}, args...)
+	if s.held != nil {
+		switch s.mode {
+		case "prepare":
+			query = "SELECT bitdx_v2_authority.prepare_ordinary_bi2x_held_close_v1($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)"
+		case "execute":
+			query = "SELECT bitdx_v2_authority.execute_ordinary_bi2x_held_close_v1($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"
+		case "confirm":
+			query = "SELECT bitdx_v2_authority.confirm_ordinary_bi2x_held_close_v1($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)"
+		default:
+			return ErrStandardV2WriteInvalid
+		}
+		runtime, _ := hex.DecodeString(s.held.RuntimeDigest)
+		signer, _ := hex.DecodeString(s.held.PairSignerDigest)
+		all = append(all, s.held.CheckpointRef, runtime, signer)
+	}
+	e = tx.QueryRow(ctx, query, all...).Scan(&raw)
 	if e != nil {
 		var pe *pgconn.PgError
 		if errors.As(e, &pe) {

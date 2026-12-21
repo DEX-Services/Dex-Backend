@@ -92,3 +92,34 @@ filled position retains 20 BI2XUSD. Wrong owner, changed order version,
 wrong runtime, ordinary stock resolver and absent consent are denied.
 Cold restart returns the original receipt and audit, and the new signed
 snapshot retains positions without the cancelled open remainder.
+
+## Optional held full-lot paired close
+
+After canonical independently approved paired close and the BI2X held-cancel
+composition, the optional close migration adds separately scoped prepare,
+execute and confirm roles. It requires the existing isolated Limit/GTC
+scope, two exact independently approved voluntary reduce-only full-lot
+consents, the same contract, and a separate pinned pair approval signer
+which cannot be the recovery signer. The reviewed fee policy permits zero
+closing fees only. The wallet still owns all size, version, custody and
+release checks; the new bridge grants no Treasury, generic close, route,
+broker or other-market permissions. Independent close policy expiration
+and revocation are also checked during deferred native commits.
+
+Run the dedicated fixture with `BITDX_BI2X_HELD_CANCEL_NATIVE=1` and
+`BITDX_BI2X_HELD_CLOSE_NATIVE=1`. The fixture opens actual positions at
+80, 100, and 140 on the same demo ten-contract ledger, then checks one
+funded independent pair at 110. The long gains 30, the short loses 10,
+and only the BI2X pool draws 20 (40 to 20); BTC stays at 70. A real cold
+database restart returns the same original receipt, trade and timestamp
+without a second debit. Another pair requires 40 while BI2X has only 20:
+both wallets and both positions remain unchanged, BTC is not touched, and
+no second paired-close receipt, audit or outbox is created. Its unresolved
+preparation keeps recovery held for explicit reconciliation. Partial,
+cross-margin, market, nonzero closing fee, bad-signature, absent-policy and
+wrong-authority cases are not accepted.
+
+This is local draft evidence and an isolated rehearsal, not a public or
+production release. The normal applications do not mount BI2X cancel/close
+or activate these roles; approved real scope, signed evidence, funds,
+delivery and a combined cutover/rollback rehearsal remain separate.

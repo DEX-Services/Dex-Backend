@@ -121,6 +121,29 @@ SQL
  export DEX_BI2X_CANCEL_WRITE_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_cancel_executor password=$cancelwrite sslmode=verify-full sslrootcert=$work/server.crt"
  export DEX_BI2X_STOCK_CANCEL_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_cancel_resolver password=$stockcancel sslmode=verify-full sslrootcert=$work/server.crt"
 fi
+if [ "${BITDX_BI2X_HELD_CLOSE_NATIVE:-0}" = 1 ]; then
+ [ "${BITDX_BI2X_HELD_CANCEL_NATIVE:-0}" = 1 ] || exit 2
+ psql -f internal/repo/sql/futures_v2_ordinary_approved_paired_close_v1.sql
+ psql -f internal/repo/sql/futures_v2_ordinary_bi2x_held_close_v1.sql
+ closeprepare=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+ closeexecute=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+ closeconfirm=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
+ psql -v closeprepare="$closeprepare" -v closeexecute="$closeexecute" -v closeconfirm="$closeconfirm" <<'SQL'
+CREATE ROLE bitdx_futures_v2_bi2x_close_preparer LOGIN PASSWORD :'closeprepare';
+CREATE ROLE bitdx_futures_v2_bi2x_close_executor LOGIN PASSWORD :'closeexecute';
+CREATE ROLE bitdx_futures_v2_bi2x_close_confirmer LOGIN PASSWORD :'closeconfirm';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_bi2x_close_preparer,bitdx_futures_v2_bi2x_close_executor,bitdx_futures_v2_bi2x_close_confirmer;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.prepare_ordinary_bi2x_held_close_v1(text,bigint,text,bigint,text,bytea,bytea,bytea,bytea,text,bytea,bytea)
+ TO bitdx_futures_v2_bi2x_close_preparer;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.execute_ordinary_bi2x_held_close_v1(text,bigint,text,bigint,text,bytea,text,bytea,text,bytea,bytea)
+ TO bitdx_futures_v2_bi2x_close_executor;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.confirm_ordinary_bi2x_held_close_v1(text,bigint,text,bigint,text,bytea,text,bytea,bytea,text,bytea,bytea)
+ TO bitdx_futures_v2_bi2x_close_confirmer;
+SQL
+ export DEX_BI2X_CLOSE_PREPARE_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_close_preparer password=$closeprepare sslmode=verify-full sslrootcert=$work/server.crt"
+ export DEX_BI2X_CLOSE_EXECUTE_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_close_executor password=$closeexecute sslmode=verify-full sslrootcert=$work/server.crt"
+ export DEX_BI2X_CLOSE_CONFIRM_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_close_confirmer password=$closeconfirm sslmode=verify-full sslrootcert=$work/server.crt"
+fi
 export BITDX_BI2X_SHARED_NATIVE=1
 export DEX_BI2X_SHARED_OWNER_DSN="host=$work port=$port dbname=$dbname user=bitdx_fixture_owner sslmode=disable"
 export DEX_BI2X_SHARED_WRITER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_held_writer password=$writerpass sslmode=verify-full sslrootcert=$work/server.crt"
