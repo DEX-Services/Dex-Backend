@@ -366,11 +366,11 @@ func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
 		financeBefore := checkAudit()
 		stage := func(tag, side string, px int64, delta time.Duration, badSignature bool, wrongSnap bool) BI2XHeldOpeningInspectionRequest {
 			t.Helper()
-			a, _ := issue("fixture-bi2x-inspect-"+tag, "inspect-"+tag, side, 100000000, 100000000, px)
+			a, lane := issue("fixture-bi2x-inspect-"+tag, "inspect-"+tag, side, 100000000, 100000000, px)
 			stamp := time.Now().UTC().Add(delta).UnixMilli()
 			r := BI2XHeldOpeningInspectionRequest{Symbol: id.Symbol, ReleaseRef: rel, ReleaseEpoch: int64(ep), WriterGeneration: int64(gen),
 				CheckpointRef: next, CheckpointSequence: 2, SnapshotDigest: bi2xInspectionSHA([]byte(after)),
-				Account: a.account, ClientID: a.client, IntentID: "fixture-independent-inspect-" + tag, OrderID: a.oid, Side: side, PriceRaw: px, QtyRaw: 100000000, Leverage: 5}
+				Account: lane.Account, ClientID: lane.ClientID, IntentID: "fixture-independent-inspect-" + tag, OrderID: lane.ID, Side: side, PriceRaw: px, QtyRaw: 100000000, Leverage: 5}
 			if wrongSnap {
 				r.SnapshotDigest = strings.Repeat("c", 64)
 			}
