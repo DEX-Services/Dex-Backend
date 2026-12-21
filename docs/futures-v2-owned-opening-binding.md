@@ -240,3 +240,43 @@ read-only wallet proof resolution, exact canonical wallet and publication
 integration. The standard backend provider remains uninstalled: opening
 transport alone does not authorize normal startup, close/cancel, funds or
 production cutover.
+
+### Private canonical owned cancellation
+
+Private wallet configuration optionally enables ownedCancel with protected
+resolverDSNFile and executorDSNFile alongside owned authority and recovery.
+The mTLS matcher may call /internal/v2/futures/owned-cancel/resolve or
+/internal/v2/futures/owned-cancel/execute under the exact configured scope and
+current writer. These are separate least-privilege verify-full PostgreSQL
+logins. The resolver starts a read-only serializable transaction; the executor
+alone can invoke the canonical wallet hold change. Neither procedure creates
+a cancellation approval. The migration grants no login, installs no user
+endpoint, and does not approve custody or trading.
+
+An independent consent verifier must stage the immutable cancel approval and
+the corresponding exact wallet hold intent for the original owned resting
+order, full scope, account, expected current version, consent and canonical
+command digest. Only that exact order’s unfilled hold is released. Position
+holds, prior filled amount, and total remain unchanged. Receipt and exact
+cancellation audit commit together; the writer and independent approval pass
+deferred checks at commit. An exact prior committed effect under the current
+writer returns the original audit/receipt with replayed=true; fresh
+unauthorized, wrong account/version or expired/revoked approvals cannot
+release cash. The read-only resolver returns a zero receipt before the real
+cancel executes, never a synthetic terminal result.
+
+The separate pinned backend client uses only private matcher POST
+/internal/v2/futures/held/cancel, not legacy cancel. It reuses the independently
+reviewed mTLS identity and validates the exact terminal response before the
+browser gets a cancellation result. An authenticated public session is not
+approval. The producer, provider and routing are not enabled live.
+
+Disposable native proof: run the standard canonical treasury harness with
+BITDX_NATIVE_STANDARD_OWNED_HTTP=1, BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF=1,
+BITDX_NATIVE_OWNED_CANCEL_AUTHORITY=1 and BITDX_NATIVE_STANDARD_CANCEL_HTTP=1.
+It tests the default-off private mTLS resolver/executor against separately
+staged synthetic evidence and an actual partially filled order. First result
+is withheld after commit; two retries after actual PostgreSQL restart recover
+one receipt, release only 22 BI2XUSD and retain 22 BI2XUSD filled collateral.
+The standalone normal backend subprocess driver is for the matcher's real
+private held fixture only; no production integration or activation is implied.

@@ -128,6 +128,20 @@ if [ "${BITDX_NATIVE_STANDARD_OWNED_HTTP:-0}" = 1 ]; then
  psql -f internal/repo/sql/futures_v2_ordinary_owned_authority_v1.sql
  psql -f internal/repo/sql/futures_v2_ordinary_owned_transport_v1.sql
  psql -f internal/repo/testdata/standard_canonical_owned_authority_seed.sql
+ if [ "${BITDX_NATIVE_OWNED_CANCEL_AUTHORITY:-0}" = 1 ]; then
+  psql -f internal/repo/sql/futures_v2_ordinary_owned_cancel_transport_v1.sql
+  cancelread=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+  cancelwrite=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+  psql -v cancelread="$cancelread" -v cancelwrite="$cancelwrite" <<'SQL'
+CREATE ROLE bitdx_futures_v2_cancel_resolver LOGIN PASSWORD :'cancelread';
+CREATE ROLE bitdx_futures_v2_cancel_executor LOGIN PASSWORD :'cancelwrite';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_cancel_resolver,bitdx_futures_v2_cancel_executor;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.resolve_ordinary_owned_cancel_v1(text,bigint,text,bigint,text,bytea,text,bytea,bytea) TO bitdx_futures_v2_cancel_resolver;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.execute_ordinary_owned_cancel_v1(text,bigint,text,bigint,text,bytea,text,bytea,bytea) TO bitdx_futures_v2_cancel_executor;
+SQL
+  export DEX_CANONICAL_CANCEL_RESOLVER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_cancel_resolver password=$cancelread sslmode=verify-full sslrootcert=$work/server.crt"
+  export DEX_CANONICAL_CANCEL_EXECUTOR_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_cancel_executor password=$cancelwrite sslmode=verify-full sslrootcert=$work/server.crt"
+ fi
  ownedpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
  psql -v ownedpass="$ownedpass" <<'SQL'
 CREATE ROLE bitdx_futures_v2_owned_caller LOGIN PASSWORD :'ownedpass';

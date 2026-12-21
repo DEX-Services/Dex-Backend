@@ -289,6 +289,11 @@ func nativeGatewayOwnedRoute(t *testing.T, admin *pgxpool.Pool, owned http.Handl
 	mux := http.NewServeMux()
 	mux.Handle(StandardFuturesV2SettlementPath, settle)
 	mux.Handle(StandardFuturesV2OwnedPath, owned)
+	if os.Getenv("BITDX_NATIVE_OWNED_CANCEL_AUTHORITY") == "1" {
+		mux.Handle(StandardFuturesV2OwnedCancelResolvePath, nativeOwnedCancelAuthorityEndpoint(t, admin, g, false))
+		mux.Handle(StandardFuturesV2OwnedCancelExecutePath, nativeOwnedCancelAuthorityEndpoint(t, admin, g, true))
+	}
+
 	if os.Getenv("BITDX_NATIVE_OPENING_RESOLVER_HTTP") == "1" {
 		mux.Handle(StandardFuturesV2OpeningResolvePath, nativeOpeningResolverEndpoint(t, admin, g))
 	}

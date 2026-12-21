@@ -3,16 +3,20 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -46,9 +50,62 @@ func nativeStandardHTTPPartialCancel(t *testing.T, ctx context.Context, admin *p
 		cmd.EffectID, release, ep, symbol, maker.Account, maker.OrderID, version, digest[:]); e != nil {
 		t.Fatal(e)
 	}
+	nativeAuthority := os.Getenv("BITDX_NATIVE_OWNED_CANCEL_AUTHORITY") == "1"
+	if nativeAuthority {
+		if _, e := admin.Exec(ctx, "INSERT INTO bitdx_v2_authority.ordinary_owned_cancel_approvals_v1(intent_id,consent_digest,effect_id,release_ref,release_epoch,symbol,order_id,account_id,expected_version,command_digest,consent_authority_ref,consent_evidence_ref,approved_at,expires_at) VALUES($1,decode($2,'hex'),$3,$4,$5,$6,$7,$8,$9,$10,'fixture-independent-cancel-authority','fixture-verified-signature',clock_timestamp(),clock_timestamp()+interval '1 minute')",
+			intent, consent, cmd.EffectID, release, ep, symbol, maker.OrderID, maker.Account, version, digest[:]); e != nil {
+			t.Fatal(e)
+		}
+	}
 	body, _ := json.Marshal(tradeCancelRequest{Symbol: symbol, Market: "FUTURES", OrderID: maker.OrderID,
 		V2CancelIntentID: intent, V2CancelConsentDigest: consent, V2ExpectedVersion: version})
 	activePool := admin
+	const ur = "spiffe://fixture.local/cancel-matcher"
+	newPrivate := func(pool *pgxpool.Pool) (*httptest.Server, *http.Client) {
+		t.Helper()
+		g := StandardV2SettlementEndpointGrant{Contract: symbol, Writer: writer, ClientURI: ur, ReleaseRef: release, ReleaseEpoch: ep}
+		mux := http.NewServeMux()
+		mux.Handle(StandardFuturesV2OwnedCancelResolvePath, nativeOwnedCancelAuthorityEndpoint(t, pool, g, false))
+		mux.Handle(StandardFuturesV2OwnedCancelExecutePath, nativeOwnedCancelAuthorityEndpoint(t, pool, g, true))
+		f := newNativeSettlementInteropTLS(t, ur)
+		srv := httptest.NewUnstartedServer(mux)
+		srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: f.ca, Certificates: []tls.Certificate{f.server}}
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		cl := srv.Client()
+		cl.Transport.(*http.Transport).TLSClientConfig.Certificates = []tls.Certificate{f.writer}
+		return srv, cl
+	}
+	var native *httptest.Server
+	var nativeClient *http.Client
+	if nativeAuthority {
+		native, nativeClient = newPrivate(admin)
+	}
+	callPrivate := func(in StandardFuturesV2CancelInput, path string, lease string, want int) (StandardFuturesV2CancelResult, error) {
+		var out StandardFuturesV2CancelResult
+		body, _ := json.Marshal(in)
+		q, e := http.NewRequestWithContext(ctx, http.MethodPost, native.URL+path, bytes.NewReader(body))
+		if e != nil {
+			return out, e
+		}
+		q.Header.Set("Content-Type", "application/json")
+		q.Header.Set("X-BitDx-Writer", writer)
+		q.Header.Set("X-BitDx-Writer-Epoch", strconv.Itoa(gen))
+		q.Header.Set("X-BitDx-Lease-Token", lease)
+		resp, e := nativeClient.Do(q)
+		if e != nil {
+			return out, e
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != want {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			return out, errors.New("unexpected private owned cancel HTTP " + strconv.Itoa(resp.StatusCode) + " " + string(raw))
+		}
+		if want == 200 {
+			e = json.NewDecoder(resp.Body).Decode(&out)
+		}
+		return out, e
+	}
 	walletToken := sha256.Sum256([]byte(token))
 	lost := true
 	firstCalls := 0
@@ -57,6 +114,38 @@ func nativeStandardHTTPPartialCancel(t *testing.T, ctx context.Context, admin *p
 		if in.Command != cmd || in.CommandDigest != hex.EncodeToString(digest[:]) || in.ReleaseRef != release || in.ReleaseEpoch != ep ||
 			in.IntentID != intent || in.ConsentDigest != consent {
 			return out, repo.ErrStandardV2WriteConflict
+		}
+		if nativeAuthority {
+			if lost {
+				if _, e := callPrivate(in, StandardFuturesV2OwnedCancelResolvePath, strings.Repeat("0", 43), 409); e != nil {
+					t.Error(e)
+					return out, e
+				}
+			}
+			resolved, e := callPrivate(in, StandardFuturesV2OwnedCancelResolvePath, token, 200)
+			if e != nil {
+				t.Error(e)
+				return out, e
+			}
+			if lost && (resolved.Receipt != (wallet.Receipt{}) || resolved.OpenHoldAfterRaw != openHold || resolved.ReleasedRaw != 0) {
+				t.Error("read-only resolver fabricated terminal cancellation")
+				return out, errors.New("nonterminal owned proof inconsistent")
+			}
+			out, e = callPrivate(in, StandardFuturesV2OwnedCancelExecutePath, token, 200)
+			if e != nil {
+				t.Error(e)
+				return out, e
+			}
+			if out.Receipt.Replayed == lost || out.ReleasedRaw != openHold || out.FilledAfterRaw != filled || out.PositionHoldAfterRaw != position {
+				t.Error("native scoped cancellation did not preserve exact partial state")
+				return out, errors.New("native scoped cancellation did not preserve exact partial state")
+			}
+			if lost {
+				firstCalls++
+				lost = false
+				return StandardFuturesV2CancelResult{}, errors.New("synthetic reply lost after scoped cancellation commit")
+			}
+			return out, nil
 		}
 		tx, e := activePool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 		if e != nil {
@@ -151,6 +240,10 @@ func nativeStandardHTTPPartialCancel(t *testing.T, ctx context.Context, admin *p
 	}
 	defer pool.Close()
 	activePool = pool
+	if nativeAuthority {
+		native, nativeClient = newPrivate(pool)
+	}
+
 	retry := makeHandler()
 	retry(maker.Account, 200)
 	retry(maker.Account, 200)

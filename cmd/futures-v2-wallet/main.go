@@ -59,6 +59,12 @@ type openingResolverConfig struct {
 	DatabaseDSNFile string `json:"databaseDSNFile"`
 }
 
+type ownedCancelConfig struct {
+	Enabled         bool   `json:"enabled"`
+	ResolverDSNFile string `json:"resolverDSNFile"`
+	ExecutorDSNFile string `json:"executorDSNFile"`
+}
+
 type publicationConfig struct {
 	Enabled         bool                             `json:"enabled"`
 	DatabaseDSNFile string                           `json:"databaseDSNFile"`
@@ -81,6 +87,7 @@ type config struct {
 	Recovery               *recoveryConfig        `json:"recovery,omitempty"`
 	OwnedAuthority         *ownedAuthorityConfig  `json:"ownedAuthority,omitempty"`
 	OpeningResolver        *openingResolverConfig `json:"openingResolver,omitempty"`
+	OwnedCancel            *ownedCancelConfig     `json:"ownedCancel,omitempty"`
 	Publication            *publicationConfig     `json:"publication,omitempty"`
 }
 
@@ -144,6 +151,23 @@ func run(ctx context.Context, args []string, status io.Writer) error {
 		defer reader.Close()
 		mux := http.NewServeMux()
 		mux.Handle(api.StandardFuturesV2OpeningResolvePath, endpoint)
+		mux.Handle("/", handler)
+		handler = mux
+	}
+	if cfg.OwnedCancel != nil && cfg.OwnedCancel.Enabled {
+		reader, read, err := prepareOwnedCancel(ctx, cfg, false)
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		exec, write, err := prepareOwnedCancel(ctx, cfg, true)
+		if err != nil {
+			return err
+		}
+		defer exec.Close()
+		mux := http.NewServeMux()
+		mux.Handle(api.StandardFuturesV2OwnedCancelResolvePath, read)
+		mux.Handle(api.StandardFuturesV2OwnedCancelExecutePath, write)
 		mux.Handle("/", handler)
 		handler = mux
 	}
@@ -376,6 +400,42 @@ func preparePublication(ctx context.Context, cfg config) (*repo.StandardV2Public
 		return nil, nil, bad
 	}
 	return client, h, nil
+}
+
+func prepareOwnedCancel(ctx context.Context, cfg config, execute bool) (*repo.StandardV2OwnedCancelAuthority, http.Handler, error) {
+	incomplete := errors.New("Futures V2 private owned cancellation authority is invalid")
+	if cfg.OwnedAuthority == nil || !cfg.OwnedAuthority.Enabled || cfg.Recovery == nil || !cfg.Recovery.Enabled {
+		return nil, nil, incomplete
+	}
+	role, path := repo.StandardV2OwnedCancelResolverRole, cfg.OwnedCancel.ResolverDSNFile
+	if execute {
+		role, path = repo.StandardV2OwnedCancelExecutorRole, cfg.OwnedCancel.ExecutorDSNFile
+	}
+	dsn, e := databaseDSNForRole(path, role)
+	if e != nil {
+		return nil, nil, incomplete
+	}
+	var symbols []string
+	var grants []api.StandardV2SettlementEndpointGrant
+	for _, g := range cfg.Grants {
+		symbols = append(symbols, g.Contract)
+		grants = append(grants, api.StandardV2SettlementEndpointGrant(g))
+	}
+	sort.Strings(symbols)
+	a, e := repo.NewStandardV2OwnedCancelAuthority(ctx, dsn, repo.StandardV2WriteScope{ReleaseRef: cfg.Grants[0].ReleaseRef, Epoch: cfg.Grants[0].ReleaseEpoch, SymbolsCSV: strings.Join(symbols, ",")}, execute)
+	if e != nil {
+		return nil, nil, incomplete
+	}
+	if e = a.Check(ctx); e != nil {
+		a.Close()
+		return nil, nil, incomplete
+	}
+	h, e := api.NewStandardV2OwnedCancelEndpoint(grants, execute, a.Apply)
+	if e != nil {
+		a.Close()
+		return nil, nil, incomplete
+	}
+	return a, h, nil
 }
 
 func prepareOpeningResolver(ctx context.Context, cfg config) (*repo.StandardV2OpeningResolver, http.Handler, error) {

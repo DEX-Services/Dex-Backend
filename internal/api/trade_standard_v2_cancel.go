@@ -24,32 +24,8 @@ type StandardFuturesV2CancelConfig struct {
 	ReleaseEpoch int64
 }
 
-// StandardFuturesV2CancelInput is not authorization. The sink must match a
-// separate verified cancellation intent to the authenticated owner, held
-// order, exact version and candidate digest under the current V2 writer.
-// It must wait for an immutable atomic custody receipt and reconcile the
-// V2 order state; neither an older order response nor a legacy API is a sink.
-type StandardFuturesV2CancelInput struct {
-	ReleaseRef              string
-	ReleaseEpoch            int64
-	IntentID, ConsentDigest string
-	Command                 wallet.Command
-	CommandDigest           string
-}
-
-func (StandardFuturesV2CancelInput) String() string { return "private standard Futures cancellation" }
-
-type StandardFuturesV2CancelResult struct {
-	ReleaseRef, Account, OrderID, IntentID, ConsentDigest, CommandDigest string
-	ReleaseEpoch, WriterGeneration                                       int64
-	Receipt                                                              wallet.Receipt
-	// Quantity fields are engine atoms. All hold, refund, and wallet amount
-	// fields are quote-wallet atoms, and are not exposed in the HTTP response.
-	QtyRaw, FilledBeforeRaw, FilledAfterRaw          int64
-	OpenHoldBeforeRaw, OpenHoldAfterRaw, ReleasedRaw int64
-	PositionHoldBeforeRaw, PositionHoldAfterRaw      int64
-	WalletTotalBeforeRaw, WalletTotalAfterRaw        int64
-}
+type StandardFuturesV2CancelInput = repo.StandardFuturesV2CancelInput
+type StandardFuturesV2CancelResult = repo.StandardFuturesV2CancelResult
 
 type StandardFuturesV2CancelSink interface {
 	CancelHeld(context.Context, StandardFuturesV2CancelInput) (StandardFuturesV2CancelResult, error)
@@ -79,20 +55,6 @@ func NewStandardFuturesV2CancelGateway(config StandardFuturesV2CancelConfig, sin
 		g.symbols[symbol] = true
 	}
 	return g, nil
-}
-
-func validOwnedCancelResult(in StandardFuturesV2CancelInput, out StandardFuturesV2CancelResult) bool {
-	c, r := in.Command, out.Receipt
-	return out.ReleaseRef == in.ReleaseRef && out.ReleaseEpoch == in.ReleaseEpoch && out.CommandDigest == in.CommandDigest &&
-		out.Account == c.UserID && out.OrderID == c.OrderID && out.IntentID == in.IntentID && out.ConsentDigest == in.ConsentDigest &&
-		out.WriterGeneration > 0 && r.EffectID == c.EffectID && r.Kind == "cancel" && r.Symbol == c.Symbol &&
-		r.Status == "applied" && r.Version == c.ExpectedVersion+1 && r.EvidenceID == "" && r.WindowID == "" && r.IncidentID == "" &&
-		r.TreasuryRaw == 0 && r.UnfundedRaw == 0 && r.RevenueRaw == 0 && r.RecoveredProfitRaw == 0 &&
-		out.QtyRaw > 0 && out.FilledBeforeRaw >= 0 && out.FilledBeforeRaw < out.QtyRaw && out.FilledAfterRaw == out.FilledBeforeRaw &&
-		out.OpenHoldBeforeRaw > 0 && out.OpenHoldAfterRaw == 0 && out.ReleasedRaw == out.OpenHoldBeforeRaw &&
-		out.PositionHoldBeforeRaw >= 0 && out.PositionHoldAfterRaw == out.PositionHoldBeforeRaw &&
-		out.WalletTotalBeforeRaw == out.WalletTotalAfterRaw && out.WalletTotalBeforeRaw >= out.OpenHoldBeforeRaw &&
-		out.WalletTotalBeforeRaw-out.OpenHoldBeforeRaw >= out.PositionHoldBeforeRaw
 }
 
 func renderV2CancelFill(atoms int64) string {
@@ -148,7 +110,7 @@ func (s *TradeServer) routeStandardFuturesV2Cancel(w http.ResponseWriter, r *htt
 		writeErrorCode(w, http.StatusConflict, "futures_v2_cancel_not_approved", "the exact owned cancellation was not approved")
 		return true
 	}
-	if err != nil || !validOwnedCancelResult(in, out) {
+	if err != nil || !repo.ValidOwnedCancelResult(in, out) {
 		writeErrorCode(w, http.StatusServiceUnavailable, "futures_v2_cancel_unconfirmed", "cancellation unconfirmed; reconcile or retry the same order and cancellation reference only")
 		return true
 	}
