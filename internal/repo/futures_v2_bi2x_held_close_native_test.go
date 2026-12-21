@@ -84,13 +84,19 @@ func runNativeBI2XHeldPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 		}
 	}
 
-	stage := func(chk, tag, longLot, longAccount, shortLot, shortAccount string) (closeApproval, StandardV2ClosePrepareRequest, StandardV2CloseConfirmRequest) {
+	stage := func(chk, tag, longLot, longAccount, shortLot, shortAccount string, requested ...int64) (closeApproval, StandardV2ClosePrepareRequest, StandardV2CloseConfirmRequest) {
 		t.Helper()
+		qty := int64(fullQty)
+		if len(requested) == 1 && requested[0] > 0 && requested[0] < fullQty {
+			qty = requested[0]
+		} else if len(requested) != 0 {
+			t.Fatal("invalid staged partial-denial test size")
+		}
 		now := time.Now()
 		p := closePair{Scope: closeScope{Symbol: id.Symbol, Release: id.ReleaseRef, Writer: id.WriterID, Checkpoint: chk, Epoch: id.Generation},
 			Long:   closeLeg{LotID: longLot, Account: longAccount, OrderID: "fixture-bi2x-" + tag + "-long-close", Version: 1, LimitRaw: px},
 			Short:  closeLeg{LotID: shortLot, Account: shortAccount, OrderID: "fixture-bi2x-" + tag + "-short-close", Version: 1, LimitRaw: px},
-			QtyRaw: fullQty, LongMaker: true}
+			QtyRaw: qty, LongMaker: true}
 		a := closeApproval{Version: 1, Pair: p, ReleaseEpoch: id.ReleaseEpoch, ApprovalRef: "fixture-bi2x-" + tag + "-dual-approval",
 			FeePolicyRef: feePolicy, LongConsentRef: "fixture-bi2x-" + tag + "-long-consent", ShortConsentRef: "fixture-bi2x-" + tag + "-short-consent",
 			OrderType: "LIMIT", MarginMode: "ISOLATED", TIF: "GTC", Voluntary: true, FullLot: true, ReduceOnly: true,
@@ -165,6 +171,72 @@ func runNativeBI2XHeldPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 		if _, e := prepare.Prepare(ctx, id, bad); !errors.Is(e, ErrStandardV2WriteInvalid) {
 			t.Fatal("unsupported fee/market/cross close admitted", e)
 		}
+	}
+	if os.Getenv("BITDX_BI2X_HELD_PARTIAL_DENIAL_NATIVE") == "1" {
+		// The positive full-lot confirm already established current lease,
+		// fee policy, checkpoint and empty book. The fixture owner now stages
+		// independently signed half-lot consents for the same two real native
+		// 1.0 lots. No custody/settlement procedure is changed to do this.
+		// First prove a truthful partial assertion is blocked by the API
+		// contract before PG. Then use the existing full-lot admission shape
+		// with the exact half qty. This grants no authority: the independent
+		// native DB must reject the declaration against canonical lot sizes.
+		half, halfIn, _ := stage(cp, "partial-quantity-denial", a.Pair.Long.LotID, a.Pair.Long.Account, a.Pair.Short.LotID, a.Pair.Short.Account, fullQty/2)
+		for _, leg := range []closeLeg{a.Pair.Long, a.Pair.Short} {
+			var qty, version int64
+			e := admin.QueryRow(ctx, `SELECT qty_raw,lot_version
+			    FROM bitdx_v2_authority.ordinary_position_holds_v1
+			    WHERE release_ref=$1 AND release_epoch=$2 AND symbol=$3 AND lot_id=$4 AND user_id=$5`,
+				id.ReleaseRef, id.ReleaseEpoch, id.Symbol, leg.LotID, leg.Account).Scan(&qty, &version)
+			if e != nil || qty != fullQty || version != 1 || half.Pair.QtyRaw*2 != qty {
+				t.Fatal("two exact owned full native lots not established", e)
+			}
+		}
+		economics := func() string {
+			t.Helper()
+			var h string
+			e := admin.QueryRow(ctx, `SELECT encode(sha256(convert_to(jsonb_build_object(
+			    'lots',(SELECT jsonb_agg(to_jsonb(x) ORDER BY lot_id) FROM bitdx_v2_authority.ordinary_position_holds_v1 x WHERE symbol=$1),
+			    'pools',(SELECT jsonb_agg(to_jsonb(x) ORDER BY symbol) FROM bitdx_v2_authority.ordinary_close_pools_v1 x WHERE release_ref=$2 AND release_epoch=$3),
+			    'balances',(SELECT jsonb_agg(to_jsonb(x) ORDER BY user_id) FROM public.user_balances x WHERE market_type='FUTURES'),
+			    'proofs',(SELECT jsonb_agg(to_jsonb(x) ORDER BY effect_id) FROM bitdx_v2_authority.ordinary_paired_close_proofs_v1 x WHERE symbol=$1),
+			    'preparations',(SELECT jsonb_agg(to_jsonb(x) ORDER BY effect_id) FROM bitdx_v2_authority.ordinary_approved_close_preparations_v1 x WHERE symbol=$1),
+			    'receipts',(SELECT jsonb_agg(to_jsonb(x) ORDER BY effect_id) FROM bitdx_v2_authority.ordinary_paired_close_receipts_v1 x WHERE symbol=$1),
+			    'audits',(SELECT jsonb_agg(to_jsonb(x) ORDER BY effect_id) FROM bitdx_v2_authority.ordinary_approved_close_audit_v1 x WHERE symbol=$1),
+			    'outbox',(SELECT jsonb_agg(to_jsonb(x) ORDER BY effect_id) FROM bitdx_v2_authority.ordinary_paired_close_outbox_v1 x WHERE symbol=$1)
+			)::text,'UTF8')),'hex')`, id.Symbol, id.ReleaseRef, id.ReleaseEpoch).Scan(&h)
+			if e != nil || len(h) != 64 {
+				t.Fatal("could not capture disposable exact economic projection", e)
+			}
+			return h
+		}
+		before := economics()
+		truth := half
+		truth.FullLot = false
+		truthIn := halfIn
+		truthIn.Approval, _ = json.Marshal(truth)
+		truthIn.ApprovalSignature = ed25519.Sign(priv, append([]byte(pairedCloseDomain), truthIn.Approval...))
+		if _, e := prepare.Prepare(ctx, id, truthIn); !errors.Is(e, ErrStandardV2WriteInvalid) {
+			t.Fatal("truthful partial falsely accepted by full-lot API", e)
+		}
+		if _, e := prepare.checkApproval(id, halfIn.Approval, halfIn.ApprovalSignature); e != nil {
+			t.Fatal("fixture must exercise native comparison, not signature/shape rejection", e)
+		}
+		var eligible bool
+		e := admin.QueryRow(ctx, `SELECT bitdx_v2_authority.approved_close_lots_current_v1($1,$2,$3,l,s,'LONG',$4)
+		    FROM bitdx_v2_authority.ordinary_voluntary_close_consents_v1 l, bitdx_v2_authority.ordinary_voluntary_close_consents_v1 s
+		    WHERE l.consent_ref=$5 AND s.consent_ref=$6`,
+			id.ReleaseRef, id.ReleaseEpoch, id.Symbol, closeKey(half.Pair), half.LongConsentRef, half.ShortConsentRef).Scan(&eligible)
+		if e != nil || eligible {
+			t.Fatal("canonical SQL incorrectly declares half of native lot a full lot", e)
+		}
+		if got, e := prepare.Prepare(ctx, id, halfIn); !errors.Is(e, ErrStandardV2WriteConflict) || got != (StandardV2ClosePrepareReply{}) {
+			t.Fatal("independently signed half-lot assertion did not fail closed in scoped native DB", e)
+		}
+		if economics() != before {
+			t.Fatal("denied partial close changed disposable custody, proofs, receipts or outbox")
+		}
+		t.Log("NATIVE_BI2X_SIGNED_HALF_LOT_DENIED_WITH_UNCHANGED_LOTS_CASH_AND_OUTBOX")
 	}
 	nativeHTTP("warm", cfg, in, read, w.Command{})
 	already, e := confirm.Confirm(ctx, id, read)
