@@ -156,6 +156,12 @@ INSERT INTO bitdx_v2_authority.owned_opening_release_v1
   'fixture-cash','fixture-recovery','fixture-proc',clock_timestamp(),clock_timestamp()+interval '5 minutes',
   true,true,true,true,true,true);
 SQL
+  # The full matcher probe begins settlement before control returns to the
+  # Go test. Only enable its already approved, isolated fixture here; the
+  # standalone wallet test separately asserts default-inactive behavior.
+  if [ -n "${BITDX_NATIVE_OWNED_MATCHER_PROBE:-}" ]; then
+   psql -c "UPDATE bitdx_v2_authority.owned_opening_release_v1 SET active=true WHERE symbol='BTC-BI2XUSD'"
+  fi
   export DEX_CANONICAL_OPENING_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_opening_caller password=$openingpass sslmode=verify-full sslrootcert=$work/server.crt"
  fi
  if [ "${BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF:-0}" = 1 ]; then

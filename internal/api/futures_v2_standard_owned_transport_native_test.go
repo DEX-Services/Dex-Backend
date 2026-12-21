@@ -222,10 +222,15 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	m.TradeID = "changed-native-proof-trade"
 	req.Payload, _ = json.Marshal(m)
 	use(srv, client, req, "", gen, nil, 409)
+	// The role-guarded proof route did not execute the fill. Exercise the
+	// existing canonical wallet as the fixture's independent effect owner.
 	ownedOpening := os.Getenv("BITDX_NATIVE_OWNED_OPENING_SETTLEMENT") == "1"
 	var openingCmd w.Command
 	var openingInitial StandardV2SettlementEndpointResult
-	if ownedOpening {
+	if ownedOpening && os.Getenv("BITDX_NATIVE_OWNED_MATCHER_PROBE") != "" {
+		openingCmd = w.Command{Version: 2, Kind: "execute", EffectID: p.EffectID, EvidenceID: p.EvidenceID, Symbol: symbol}
+	}
+	if ownedOpening && os.Getenv("BITDX_NATIVE_OWNED_MATCHER_PROBE") == "" {
 		reader, err := repo.NewStandardV2OpeningSettlementReleaseReader(ctx, os.Getenv("DEX_CANONICAL_OPENING_DSN"),
 			repo.StandardV2WriteScope{ReleaseRef: release, Epoch: ep, SymbolsCSV: symbol})
 		if err != nil {
@@ -300,8 +305,6 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The role-guarded proof route did not execute the fill. Exercise the
-	// existing canonical wallet as the fixture's independent effect owner.
 	if os.Getenv("BITDX_NATIVE_STANDARD_GATEWAY_HANDOFF") == "1" {
 		cmd := w.Command{Version: 2, Kind: "execute", EffectID: p.EffectID, Symbol: symbol, EvidenceID: p.EvidenceID}
 		initial := nativeGatewayFixtureExecute(t, ctx, client, srv.URL, writer, token, gen, cmd)
