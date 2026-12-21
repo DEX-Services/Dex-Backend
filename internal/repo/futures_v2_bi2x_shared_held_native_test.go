@@ -1,0 +1,371 @@
+package repo
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	w "github.com/dex/dex-backend/internal/futuresv2wire"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const bi2xHeldWriterProc = "bitdx_v2_authority.dispatch_ordinary_bi2x_held_v1(text,bigint,text,bigint,text,bytea,text,bytea,text,text,text,text,text,bigint,bytea,bytea)"
+const bi2xHeldWriterRole = "bitdx_futures_v2_bi2x_held_writer"
+
+func TestNativeBI2XHeldSharedCanonicalLedger(t *testing.T) {
+	if os.Getenv("BITDX_BI2X_SHARED_NATIVE") != "1" {
+		t.Skip("owned shared-ledger BI2X rehearsal only")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	work, e := filepath.EvalSymlinks(os.Getenv("DEX_BI2X_SHARED_TEST_DIR"))
+	info, ie := os.Lstat(work)
+	const database = "bitdx_bi2x_shared_fixture"
+	if e != nil || ie != nil || !info.IsDir() || info.Mode().Perm() != 0700 || (filepath.Dir(work) != "/tmp" && filepath.Dir(work) != "/private/tmp") ||
+		!strings.HasPrefix(filepath.Base(work), "bitdx-bi2x-shared-native-") {
+		t.Fatal("unexpected shared native fixture")
+	}
+	parse := func(env, role string, owner bool) *pgxpool.Config {
+		t.Helper()
+		d, e := pgxpool.ParseConfig(os.Getenv(env))
+		if e != nil {
+			t.Fatal("invalid native fixture DSN")
+		}
+		host := d.ConnConfig.Host
+		if owner {
+			host, e = filepath.EvalSymlinks(host)
+			if e != nil || host != work {
+				t.Fatal("not the fixture socket")
+			}
+		} else if host != "127.0.0.1" || d.ConnConfig.TLSConfig == nil || d.ConnConfig.TLSConfig.InsecureSkipVerify {
+			t.Fatal("not the fixture TLS connection")
+		}
+		if d.ConnConfig.Database != database || d.ConnConfig.User != role || len(d.ConnConfig.Fallbacks) != 0 {
+			t.Fatal("unexpected native role or database")
+		}
+		return d
+	}
+	adminConfig := parse("DEX_BI2X_SHARED_OWNER_DSN", "bitdx_fixture_owner", true)
+	link := func(c *pgxpool.Config) *pgxpool.Pool {
+		t.Helper()
+		if c.ConnConfig.Port != adminConfig.ConnConfig.Port {
+			t.Fatal("fixture port differs")
+		}
+		p, e := pgxpool.NewWithConfig(ctx, c)
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(p.Close)
+		return p
+	}
+	admin := link(adminConfig)
+	writer := link(parse("DEX_BI2X_SHARED_WRITER_DSN", bi2xHeldWriterRole, false))
+	_ = parse("DEX_BI2X_SHARED_READER_DSN", BI2XHeldRole, false)
+	stock := parse("DEX_BI2X_SHARED_STOCK_DSN", StandardV2RecoveryRole, false)
+	const rel, writerID, token = "canonical-fixture-release", "fixture-independent-bi2x-writer", "fixture-only-bi2x-held-lease-token"
+	const ep, gen = 11, 15
+	const anchor, next = "fixture-bi2x-independent-anchor", "fixture-bi2x-postfill-checkpoint"
+	const btcWriter, btcToken = "wallet-fixture-writer", "fixture-current-owned-writer-token"
+	const custodyAcct, custodyRef, fundRef = "fixture-bi2x-ordinary", "fixture-independent-bi2x-custody", "fixture-bi2x-funding-receipt"
+	var rawDir string
+	if e := admin.QueryRow(ctx, `SELECT current_setting('data_directory')`).Scan(&rawDir); e != nil {
+		t.Fatal(e)
+	}
+	actual, e := filepath.EvalSymlinks(rawDir)
+	if e != nil || actual != filepath.Join(work, "data") {
+		t.Fatal("not owned fixture cluster")
+	}
+	checkNegative := func(e error, code string) {
+		t.Helper()
+		var pg *pgconn.PgError
+		if !errors.As(e, &pg) || pg.Code != code {
+			t.Fatalf("want PostgreSQL %s, got %v", code, e)
+		}
+	}
+	do := func(sql string, args ...any) {
+		t.Helper()
+		if _, e := admin.Exec(ctx, sql, args...); e != nil {
+			t.Fatal(e)
+		}
+	}
+	prior := func() string {
+		t.Helper()
+		var s string
+		e := admin.QueryRow(ctx, `SELECT jsonb_build_object('leases',(SELECT jsonb_agg(to_jsonb(l) ORDER BY symbol) FROM bitdx_v2_authority.ordinary_hold_leases_v1 l
+		  WHERE symbol<>'BI2X-BI2XUSD'), 'receipts',(SELECT jsonb_agg(to_jsonb(r) ORDER BY effect_id) FROM bitdx_v2_authority.ordinary_opening_fill_receipts_v1 r
+		  WHERE symbol<>'BI2X-BI2XUSD'),'cash',(SELECT jsonb_agg(to_jsonb(b) ORDER BY user_id) FROM public.user_balances b WHERE user_id IN
+		  ('fixture-btc-ordinary','owned-maker-a','owned-maker-b','owned-taker-s','owned-no-funds')),'pool',(SELECT to_jsonb(c) FROM bitdx_v2_authority.ordinary_close_pools_v1 c WHERE symbol='BTC-BI2XUSD'))::text`).Scan(&s)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return s
+	}
+	before := prior()
+	pub, private, e := ed25519.GenerateKey(rand.Reader)
+	if e != nil {
+		t.Fatal(e)
+	}
+	keyHash := sha256.Sum256(pub)
+	runtime := sha256.Sum256([]byte("synthetic independent full BI2X hosted rehearsal, never production assent"))
+	badRuntime := sha256.Sum256([]byte("not the independently approved runtime"))
+	lease := sha256.Sum256([]byte(token))
+	pins := BI2XHeldRecoveryPins{BI2XHeldSymbol, "BI2XUSD", "v2mark:BI2X", "bitdxfeed:BI2X", hex.EncodeToString(runtime[:]), true, pub}
+	reader := func(p BI2XHeldRecoveryPins) *BI2XHeldRecovery {
+		t.Helper()
+		r, e := NewBI2XHeldRecovery(ctx, os.Getenv("DEX_BI2X_SHARED_READER_DSN"), rel, ep, p)
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(r.Close)
+		return r
+	}
+	x := reader(pins)
+	id := StandardV2WriteIdentity{Symbol: BI2XHeldSymbol, WriterID: writerID, LeaseToken: token, ReleaseRef: rel, ReleaseEpoch: ep, Generation: gen, OrderMode: "LIMIT_GTC"}
+	btc := StandardV2WriteIdentity{Symbol: "BTC-BI2XUSD", WriterID: btcWriter, LeaseToken: btcToken, ReleaseRef: rel, ReleaseEpoch: ep, Generation: 14, OrderMode: "LIMIT_GTC"}
+	fixtureAnchor := func(id StandardV2WriteIdentity, ref string, seq int64) string {
+		t.Helper()
+		var snap string
+		if e := admin.QueryRow(ctx, `SELECT bitdx_v2_authority.build_ordinary_recovery_snapshot_v1($1,$2,$3)`, rel, ep, id.Symbol).Scan(&snap); e != nil {
+			t.Fatal(e)
+		}
+		h := sha256.Sum256([]byte(snap))
+		now := time.Now().UTC()
+		m := RecoveryManifest{Version: 1, Symbol: id.Symbol, ReleaseRef: rel, ReleaseEpoch: ep, Writer: id.WriterID, Generation: id.Generation,
+			CheckpointRef: ref, Sequence: seq, ApprovalRef: "fixture-independent-checkpoint-issuer", Product: "LIMIT_GTC", Currency: "BI2XUSD",
+			IssuedAt: now.Add(-time.Second), ExpiresAt: now.Add(3 * time.Minute), SnapshotSHA256: hex.EncodeToString(h[:]), V1Drained: true}
+		raw, _ := json.Marshal(m)
+		do(`INSERT INTO bitdx_v2_authority.ordinary_recovery_checkpoints_v1 VALUES($1,$2,$3,$4,$5,$6,$7)`, rel, ep, id.Symbol, seq, ref, raw, ed25519.Sign(private, raw))
+		return snap
+	}
+	fixtureAnchor(btc, "fixture-before-bi2x-btc-anchor", 2)
+	stockReader, e := NewStandardV2RecoveryReader(ctx, os.Getenv("DEX_BI2X_SHARED_STOCK_DSN"),
+		StandardV2WriteScope{ReleaseRef: rel, Epoch: ep, SymbolsCSV: "BTC-BI2XUSD"}, pub)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer stockReader.Close()
+	btcReq := StandardV2RecoveryRequest{Symbol: btc.Symbol, CheckpointRef: "fixture-before-bi2x-btc-anchor", MinimumSequence: 2}
+	old, e := stockReader.Read(ctx, btc, btcReq)
+	if e != nil {
+		t.Fatal("original nine-contract recovery broken", e)
+	}
+	stockPool := link(stock)
+	standardDenied := func() {
+		t.Helper()
+		tx, e := stockPool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable, AccessMode: pgx.ReadOnly})
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer tx.Rollback(ctx)
+		_, e = tx.Exec(ctx, `SELECT * FROM bitdx_v2_authority.read_ordinary_recovery_snapshot_v1($1,$2,$3,$4,$5,$6,1,$7)`, rel, ep, id.Symbol, writerID, gen, lease[:], anchor)
+		checkNegative(e, "P8701")
+	}
+	_, e = admin.Exec(ctx, `INSERT INTO bitdx_v2_authority.ordinary_hold_leases_v1
+	VALUES($1,$2,$3,$4,$5,$6,clock_timestamp()+interval '5 minutes',clock_timestamp()+interval '3 minutes',true)`, rel, ep, id.Symbol, writerID, gen, lease[:])
+	checkNegative(e, "P8701")
+	do(`INSERT INTO bitdx_v2_authority.ordinary_hold_leases_v1
+	VALUES($1,$2,$3,$4,14,sha256('fixture-earlier-bi2x-fence'::bytea),clock_timestamp()+interval '5 minutes',clock_timestamp()+interval '3 minutes',false)`, rel, ep, id.Symbol, writerID)
+	fixtureAnchor(id, anchor, 1)
+	do(`INSERT INTO bitdx_v2_authority.ordinary_bi2x_held_approvals_v1(release_ref,release_epoch,symbol,asset,mark_key,source_id,writer_id,generation,writer_token_digest,
+	 checkpoint_ref,checkpoint_pubkey_digest,runtime_digest,market_approval_ref,writer_approval_ref,custody_approval_ref,checkpoint_approval_ref,
+	 custody_user_id,funding_receipt_ref,approved_at,expires_at)
+	VALUES($1,$2,$3,'BI2XUSD','v2mark:BI2X','bitdxfeed:BI2X',$4,$5,$6,$7,$8,$9,'fixture-bi2x-market','fixture-bi2x-writer',
+	 $10,'fixture-bi2x-signer',$11,$12,clock_timestamp()-interval '1 second',clock_timestamp()+interval '8 minutes')`,
+		rel, ep, id.Symbol, writerID, gen, lease[:], anchor, keyHash[:], runtime[:], custodyRef, custodyAcct, fundRef)
+	do(`UPDATE bitdx_v2_authority.ordinary_hold_leases_v1 SET generation=$2,token_digest=$3,active=true
+	  WHERE symbol=$1`, id.Symbol, gen, lease[:])
+	standardDenied()
+	type input struct {
+		op                                                 string
+		approval, account, client, oid, ver, gate, payload any
+	}
+	call := func(book, checkpoint string, digest []byte, a input) ([]byte, error) {
+		t.Helper()
+		tx, e := beginStandardV2PrivateRole(ctx, writer, bi2xHeldWriterRole, bi2xHeldWriterProc, pgx.ReadWrite)
+		if e != nil {
+			return nil, e
+		}
+		defer tx.Rollback(ctx)
+		var got []byte
+		e = tx.QueryRow(ctx, `SELECT bitdx_v2_authority.dispatch_ordinary_bi2x_held_v1($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+			rel, ep, book, gen, writerID, lease[:], checkpoint, digest, a.op, a.approval, a.account, a.client, a.oid, a.ver, a.gate, a.payload).Scan(&got)
+		if e != nil {
+			return nil, e
+		}
+		return got, tx.Commit(ctx)
+	}
+	expect := func(a input) StandardV2OwnedReply {
+		t.Helper()
+		raw, e := call(id.Symbol, anchor, runtime[:], a)
+		if e != nil {
+			t.Fatal(a.op, e)
+		}
+		var o StandardV2OwnedReply
+		if !decodeCanonicalRecovery(raw, &o) {
+			t.Fatal("bad held native reply")
+		}
+		return o
+	}
+	abs := StandardV2RecoveryRequest{Symbol: id.Symbol, CheckpointRef: anchor, MinimumSequence: 1}
+	if _, e := x.Read(ctx, id, abs); !errors.Is(e, ErrStandardV2WriteConflict) {
+		t.Fatal("BTC funding improperly backed BI2X recovery", e)
+	}
+	_, e = call(id.Symbol, anchor, runtime[:], input{op: "confirmOpening", oid: "book-" + strings.Repeat("a", 64)})
+	checkNegative(e, "P8701")
+	do(`INSERT INTO bitdx_v2_authority.ordinary_close_allocation_proofs_v1 VALUES($1,$2,$3,$4,'BI2XUSD',40000000,40000000,$5,$6,clock_timestamp()+interval '10 minutes',true)`, rel, ep, id.Symbol, custodyAcct, fundRef, custodyRef)
+	tx, e := admin.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer tx.Rollback(ctx)
+	if _, e = tx.Exec(ctx, `SELECT bitdx_v2_authority.register_ordinary_close_pool_v1($1,$2,$3)`, rel, ep, id.Symbol); e != nil {
+		t.Fatal(e)
+	}
+	if e = tx.Commit(ctx); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := x.Read(ctx, id, abs); e != nil {
+		t.Fatal("scoped opening anchor denied", e)
+	}
+	_, e = call(id.Symbol, anchor, runtime[:], input{op: "cancel"})
+	checkNegative(e, "P8703")
+	_, e = call(id.Symbol, anchor, runtime[:], input{op: "close"})
+	checkNegative(e, "P8703")
+	do(`GRANT SELECT ON bitdx_v2_authority.ordinary_bi2x_held_approvals_v1 TO bitdx_futures_v2_bi2x_held_recovery`)
+	if _, e := x.Read(ctx, id, abs); !errors.Is(e, ErrStandardV2WriteUnavailable) {
+		t.Fatal("overbroad role read allowed", e)
+	}
+	do(`REVOKE SELECT ON bitdx_v2_authority.ordinary_bi2x_held_approvals_v1 FROM bitdx_futures_v2_bi2x_held_recovery`)
+	_, e = call("ETH-BI2XUSD", anchor, runtime[:], input{op: "confirmOpening", oid: "book-" + strings.Repeat("a", 64)})
+	checkNegative(e, "P8701")
+	_, e = call(id.Symbol, anchor, badRuntime[:], input{op: "confirmOpening", oid: "book-" + strings.Repeat("a", 64)})
+	checkNegative(e, "P8701")
+	do(`INSERT INTO bitdx_v2_authority.owned_opening_release_v1 VALUES($1,$2,$3,'fixture-bi2x-exact-opening-release',
+	  'fixture-bi2x-opening-custody','fixture-bi2x-cash-reconcile','fixture-bi2x-recovery','fixture-bi2x-proc-review',
+	  clock_timestamp()-interval '1 second',clock_timestamp()+interval '5 minutes',true,true,true,true,true,true,true)`, rel, ep, id.Symbol)
+
+	issue := func(acct, client, side string, qty, cash int64) (input, ownedTransportLeg) {
+		t.Helper()
+		const px = 10_000_000_000
+		const leverage = 5
+		const policyID = "fixture-bi2x-independent-policy"
+		do(`INSERT INTO public.user_balances(user_id,market_type,"BI2XUSD","BI2XUSD_locked") VALUES($1,'FUTURES',$2,0)`, acct, cash)
+		do(`SELECT bitdx_v2_authority.enroll_ordinary_hold_wallet_v1($1,$2,$3,'fixture-independently-drained-bi2x-demo-account')`, acct, rel, ep)
+		oid := ownedOrderHex(id.Symbol, rel, acct, client)
+		ap := "fixture-bi2x-approved-" + client
+		b, _ := json.Marshal(w.Command{Version: 2, Kind: "reserve", EffectID: "reserve-" + oid, Symbol: id.Symbol, PolicyID: policyID, OrderID: oid, UserID: acct,
+			RiskRaw: qty / 5, QtyRaw: qty, LimitPriceRaw: px, MaxPriceRaw: px, Leverage: leverage, Side: side, TimeInForce: "GTC"})
+		d := sha256.Sum256(b)
+		ticket := sha256.Sum256([]byte("fixture independently staged " + ap))
+		do(`INSERT INTO bitdx_v2_authority.ordinary_owned_place_approvals_v1 VALUES
+		 ($1,$2,$3,$4,$5,$6,$7,$8,'fixture-bi2x-independent-gateway','fixture-exact-custody-owner','fixture-alt-policy',
+		  $9,$10,$11,$12,$13,$13,5,50,0,0,0,500000,clock_timestamp()-interval '1 second',clock_timestamp()+interval '3 minutes')`,
+			ap, rel, ep, id.Symbol, anchor, acct, client, ticket[:], d[:], policyID, side, qty, px)
+		dir := "BUY"
+		if side == "SHORT" {
+			dir = "SELL"
+		}
+		return input{op: "admit", approval: ap, account: acct, client: client, oid: oid, gate: ticket[:], payload: b},
+			ownedTransportLeg{ID: oid, Account: acct, ClientID: client, Side: dir, PriceRaw: px, QtyRaw: qty, Leverage: leverage}
+	}
+	maker, buy := issue("fixture-bi2x-maker", "bi2x-bid", "LONG", 200000000, 100000000)
+	taker, sell := issue("fixture-bi2x-taker", "bi2x-ask", "SHORT", 100000000, 100000000)
+	notFunded, _ := issue("fixture-bi2x-underfunded", "bi2x-poor", "LONG", 100000000, 1)
+	_, e = call(id.Symbol, anchor, runtime[:], notFunded)
+	checkNegative(e, "P8702")
+	if got := expect(maker); got.Receipt == nil {
+		t.Fatal("canonical BI2X reserve absent")
+	}
+	if got := expect(input{op: "seal", account: maker.account, client: maker.client, oid: maker.oid, ver: int64(1)}); got.Outcome != "RESTING" {
+		t.Fatal("unconfirmed BI2X maker")
+	}
+	if got := expect(taker); got.Receipt == nil {
+		t.Fatal("canonical BI2X taker reserve absent")
+	}
+	c := ownedTransportCandidate{Scope: ownedTransportScope{Symbol: id.Symbol, Release: rel, Writer: writerID, Checkpoint: anchor, Epoch: ep},
+		TradeID: "fixture-bi2x-one-fill", Currency: "BI2XUSD", Buyer: buy, Seller: sell, MakerOrderID: buy.ID, TakerOrderID: sell.ID, PriceRaw: buy.PriceRaw, QtyRaw: sell.QtyRaw,
+		ExecutedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	b, _ := json.Marshal(c)
+	p := expect(input{op: "prepare", payload: b}).Preparation
+	if p == nil {
+		t.Fatal("canonical BI2X proof absent")
+	}
+	fill, _ := json.Marshal(w.Command{Version: 2, Kind: "execute", Symbol: id.Symbol, EffectID: p.EffectID, EvidenceID: p.EvidenceID})
+	proof := expect(input{op: "execute", oid: p.EffectID, payload: fill}).OpeningConfirmation
+	if proof == nil || proof.TradeID != c.TradeID || proof.EvidenceID != p.EvidenceID {
+		t.Fatal("BI2X wallet proof mismatch")
+	}
+	_, e = call(id.Symbol, anchor, runtime[:], input{op: "execute", oid: p.EffectID, payload: fill})
+	checkNegative(e, "P8701")
+	if q := expect(input{op: "confirmOpening", oid: p.EffectID}).OpeningConfirmation; q == nil || *q != *proof {
+		t.Fatal("opening receipt changed on exact confirmation")
+	}
+	if q := expect(input{op: "seal", account: taker.account, client: taker.client, oid: taker.oid, ver: int64(2)}); q.Outcome != "FILLED" {
+		t.Fatal("unconfirmed BI2X taker")
+	}
+	after := fixtureAnchor(id, next, 2)
+	req := StandardV2RecoveryRequest{Symbol: id.Symbol, CheckpointRef: next, MinimumSequence: 2}
+	out, e := x.Read(ctx, id, req)
+	if e != nil || string(out.Snapshot) != after {
+		t.Fatal("real shared-ledger BI2X signed recovery failed", e)
+	}
+	var state canonicalRecoveryView
+	if !decodeCanonicalRecovery(out.Snapshot, &state) || len(state.Orders) != 1 || len(state.Positions) != 2 || len(state.Outbox) != 1 || state.Outbox[0].EffectID != p.EffectID {
+		t.Fatal("BI2X held state or event count differs")
+	}
+	stockAfter, e := stockReader.Read(ctx, btc, btcReq)
+	if e != nil || !bytes.Equal(old.Snapshot, stockAfter.Snapshot) || before != prior() {
+		t.Fatal("existing BTC ledger, ordinary clearing or nine contract leases changed", e)
+	}
+	if _, e := x.Read(ctx, id, abs); !errors.Is(e, ErrStandardV2WriteConflict) {
+		t.Fatal("stale BI2X checkpoint accepted", e)
+	}
+	pg := os.Getenv("BITDX_LAB_PG_BIN")
+	if pg == "" {
+		pg = "/Library/PostgreSQL/18/bin"
+	}
+	restart := exec.CommandContext(ctx, filepath.Join(pg, "pg_ctl"), "-D", filepath.Join(work, "data"), "-l", filepath.Join(work, "postgres.log"), "-m", "fast", "-w", "restart")
+	if output, e := restart.CombinedOutput(); e != nil {
+		t.Fatalf("disposable shared postgres restart: %v %s", e, output)
+	}
+	admin.Reset()
+	writer.Reset()
+	fresh := reader(pins)
+	recovered, e := fresh.Read(ctx, id, req)
+	if e != nil || !bytes.Equal(out.Snapshot, recovered.Snapshot) || !bytes.Equal(out.Manifest, recovered.Manifest) {
+		t.Fatal("held BI2X cold evidence changed", e)
+	}
+	sealed, e := call(id.Symbol, next, runtime[:], input{op: "confirmOpening", oid: p.EffectID})
+	var cold StandardV2OwnedReply
+	if e != nil || !decodeCanonicalRecovery(sealed, &cold) || cold.OpeningConfirmation == nil || cold.OpeningConfirmation.TradeID != proof.TradeID ||
+		cold.OpeningConfirmation.EvidenceID != proof.EvidenceID || cold.OpeningConfirmation.CandidateDigest != proof.CandidateDigest {
+		t.Fatal("cold BI2X canonical wallet receipt changed", e)
+	}
+	var total, btcCash, bi2xCash int64
+	e = admin.QueryRow(ctx, `SELECT (SELECT count(*) FROM bitdx_v2_authority.ordinary_hold_leases_v1),
+	 (SELECT principal_raw FROM bitdx_v2_authority.ordinary_close_pools_v1 WHERE symbol='BTC-BI2XUSD'),
+	 (SELECT principal_raw FROM bitdx_v2_authority.ordinary_close_pools_v1 WHERE symbol='BI2X-BI2XUSD')`).Scan(&total, &btcCash, &bi2xCash)
+	if e != nil || total != 10 || btcCash != 70000000 || bi2xCash != 40000000 || before != prior() {
+		t.Fatal("shared book identity or exact custody shifted", e)
+	}
+	do(`UPDATE bitdx_v2_authority.ordinary_bi2x_held_approvals_v1 SET revoked=true WHERE symbol=$1`, id.Symbol)
+	if _, e := fresh.Read(ctx, id, req); !errors.Is(e, ErrStandardV2WriteConflict) {
+		t.Fatal("revoked BI2X evidence served", e)
+	}
+	_, e = call(id.Symbol, next, runtime[:], input{op: "confirmOpening", oid: p.EffectID})
+	checkNegative(e, "P8701")
+	t.Log("ten contracts on one canonical demo ledger: held BI2X made one owned fill; without its own prefund BTC cash could not qualify; signed recovery and receipt survive cold restart, other books unchanged")
+}

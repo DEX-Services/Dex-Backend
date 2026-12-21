@@ -1,0 +1,109 @@
+#!/bin/sh
+# Fresh shared canonical ledger: nine original contracts plus exact BI2X held scope, all demo funds.
+set -eu
+umask 077
+cd "$(dirname "$0")/../../.."
+unset PGHOST PGHOSTADDR PGPORT PGUSER PGPASSWORD PGDATABASE PGSERVICE PGSERVICEFILE PGOPTIONS PGDATA PGSSLMODE
+pg=${BITDX_LAB_PG_BIN:-/Library/PostgreSQL/18/bin}
+port=${BITDX_BI2X_SHARED_TEST_PORT:-56674}
+case "$port" in ''|*[!0-9]*) exit 2 ;; esac
+work=$(mktemp -d /tmp/bitdx-bi2x-shared-native-XXXXXXXX)
+cleanup() {
+ if [ -f "$work/data/postmaster.pid" ]; then "$pg/pg_ctl" -D "$work/data" -m immediate -w stop >/dev/null 2>&1 || return 1; fi
+ rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+"$pg/initdb" -D "$work/data" -U bitdx_fixture_owner --auth-local=trust --auth-host=scram-sha-256 --no-locale -E UTF8 >/dev/null
+cat >"$work/cert.conf" <<'CERT'
+[req]
+prompt = no
+distinguished_name = dn
+x509_extensions = extensions
+[dn]
+CN = owned-canonical-treasury-fixture
+[extensions]
+subjectAltName = IP:127.0.0.1
+basicConstraints = critical,CA:TRUE
+keyUsage = digitalSignature,keyEncipherment,keyCertSign
+extendedKeyUsage = serverAuth
+CERT
+openssl req -x509 -nodes -newkey rsa:2048 -days 1 -config "$work/cert.conf" -keyout "$work/server.key" -out "$work/server.crt" >/dev/null 2>&1
+chmod 600 "$work/server.key"
+cat >>"$work/data/postgresql.conf" <<EOF2
+listen_addresses = '127.0.0.1'
+unix_socket_directories = '$work'
+port = $port
+ssl = on
+ssl_cert_file = '$work/server.crt'
+ssl_key_file = '$work/server.key'
+EOF2
+"$pg/pg_ctl" -D "$work/data" -l "$work/postgres.log" -w start >/dev/null
+dbname=bitdx_bi2x_shared_fixture
+"$pg/createdb" -h "$work" -p "$port" -U bitdx_fixture_owner "$dbname"
+password=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+psql() {
+ "$pg/psql" -X -v ON_ERROR_STOP=1 -h "$work" -p "$port" -U bitdx_fixture_owner -d "$dbname" "$@"
+}
+psql -v fixturepass="$password" <<'SQL'
+CREATE ROLE bitdx_futures_v2_wallet_authority NOLOGIN;
+CREATE ROLE bitdx_futures_v2_treasury_caller NOLOGIN;
+CREATE SCHEMA bitdx_v2_authority AUTHORIZATION bitdx_futures_v2_wallet_authority;
+REVOKE TEMP ON DATABASE bitdx_bi2x_shared_fixture FROM PUBLIC;
+CREATE TABLE public.user_balances(
+ balance_id bigserial PRIMARY KEY,user_id text NOT NULL,market_type varchar(15) NOT NULL,
+ "BI2XUSD" numeric(38,0) NOT NULL,"BI2XUSD_locked" numeric(38,0) NOT NULL,
+ updated_at timestamptz NOT NULL DEFAULT now(),UNIQUE(user_id,market_type));
+GRANT SELECT(user_id,market_type,"BI2XUSD","BI2XUSD_locked"),UPDATE("BI2XUSD","BI2XUSD_locked",updated_at)
+ ON public.user_balances TO bitdx_futures_v2_wallet_authority;
+GRANT TRIGGER ON public.user_balances TO bitdx_futures_v2_wallet_authority;
+SQL
+psql -f internal/repo/sql/futures_v2_ordinary_order_holds_v1.sql
+psql -f internal/repo/sql/futures_v2_ordinary_opening_fill_v1.sql
+psql -f internal/repo/sql/futures_v2_ordinary_opening_fees_v1.sql
+psql -f internal/repo/sql/futures_v2_ordinary_paired_close_v1.sql
+psql -f internal/repo/sql/futures_v2_ordinary_recovery_snapshot_v1.sql
+psql -f internal/repo/sql/futures_v2_ordinary_owned_authority_v1.sql
+psql -f internal/repo/sql/futures_v2_ordinary_owned_transport_v1.sql
+psql -f internal/repo/sql/futures_v2_ordinary_opening_settlement_binding_v1.sql
+psql -f internal/repo/sql/futures_v2_ordinary_owned_opening_confirmation_v1.sql
+psql <<'SQL'
+INSERT INTO public.user_balances(user_id,market_type,"BI2XUSD","BI2XUSD_locked") VALUES
+ ('fixture-btc-ordinary','FUTURES',70000000,0),('fixture-bi2x-ordinary','FUTURES',40000000,0);
+SET ROLE bitdx_futures_v2_wallet_authority;
+INSERT INTO bitdx_v2_authority.ordinary_hold_leases_v1
+SELECT 'canonical-fixture-release',11,s,'wallet-fixture-writer',13,sha256(convert_to(s||'initial-synthetic-lease','UTF8')),
+ clock_timestamp()+interval '15 minutes',clock_timestamp()+interval '10 minutes',s<>'BTC-BI2XUSD'
+FROM unnest(ARRAY['BTC-BI2XUSD','ETH-BI2XUSD','AVAX-BI2XUSD','LINK-BI2XUSD','SOL-BI2XUSD','DOGE-BI2XUSD','TAO-BI2XUSD','ADA-BI2XUSD','XRP-BI2XUSD']) s;
+INSERT INTO bitdx_v2_authority.ordinary_close_allocation_proofs_v1 VALUES
+ ('canonical-fixture-release',11,'BTC-BI2XUSD','fixture-btc-ordinary','BI2XUSD',70000000,70000000,
+  'fixture-btc-cash-receipt','fixture-btc-custody-approval',clock_timestamp()+interval '10 minutes',true);
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+ SELECT bitdx_v2_authority.register_ordinary_close_pool_v1('canonical-fixture-release',11,'BTC-BI2XUSD');
+COMMIT;
+SQL
+psql -f internal/repo/testdata/standard_canonical_owned_authority_native.sql
+psql -f internal/repo/sql/futures_v2_ordinary_bi2x_shared_held_v1.sql
+writerpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+readpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+stockpass=$(python3 -c 'import secrets;print(secrets.token_hex(24))')
+psql -v writerpass="$writerpass" -v readpass="$readpass" -v stockpass="$stockpass" <<'SQL'
+CREATE ROLE bitdx_futures_v2_bi2x_held_writer LOGIN PASSWORD :'writerpass';
+CREATE ROLE bitdx_futures_v2_bi2x_held_recovery LOGIN PASSWORD :'readpass';
+CREATE ROLE bitdx_futures_v2_recovery_caller LOGIN PASSWORD :'stockpass';
+GRANT USAGE ON SCHEMA bitdx_v2_authority TO bitdx_futures_v2_bi2x_held_writer,bitdx_futures_v2_bi2x_held_recovery,bitdx_futures_v2_recovery_caller;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.dispatch_ordinary_bi2x_held_v1(text,bigint,text,bigint,text,bytea,text,bytea,text,text,text,text,text,bigint,bytea,bytea)
+ TO bitdx_futures_v2_bi2x_held_writer;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.read_ordinary_bi2x_held_v1(text,bigint,text,text,bigint,bytea,bigint,text,bytea,bytea)
+ TO bitdx_futures_v2_bi2x_held_recovery;
+GRANT EXECUTE ON FUNCTION bitdx_v2_authority.read_ordinary_recovery_snapshot_v1(text,bigint,text,text,bigint,bytea,bigint,text)
+ TO bitdx_futures_v2_recovery_caller;
+SQL
+export BITDX_BI2X_SHARED_NATIVE=1
+export DEX_BI2X_SHARED_OWNER_DSN="host=$work port=$port dbname=$dbname user=bitdx_fixture_owner sslmode=disable"
+export DEX_BI2X_SHARED_WRITER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_held_writer password=$writerpass sslmode=verify-full sslrootcert=$work/server.crt"
+export DEX_BI2X_SHARED_READER_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_bi2x_held_recovery password=$readpass sslmode=verify-full sslrootcert=$work/server.crt"
+export DEX_BI2X_SHARED_STOCK_DSN="host=127.0.0.1 port=$port dbname=$dbname user=bitdx_futures_v2_recovery_caller password=$stockpass sslmode=verify-full sslrootcert=$work/server.crt"
+export DEX_BI2X_SHARED_TEST_DIR="$work"
+export GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off
+go test -race -count=1 ./internal/repo -run '^TestNativeBI2XHeldSharedCanonicalLedger$' -v
