@@ -90,3 +90,30 @@ PostgreSQL resources.
    proved by the native test. Reconcile drained V1 before activation. After a
    V2 effect commits, keep the contract fenced and recover forward unless a
    signed, reconciled handback is independently proved.
+
+### Default-off normal HTTP bridge
+
+The normal POST /trade/order handler now has an optional opening bridge. There
+is no standard startup registration: the production server leaves the injected
+bridge nil. Enabling it requires code-level operator assembly of an exact
+release/epoch market allowlist, the existing role-scoped independently approved
+issuer, and a held-only matcher sink. A public login or a browser-created
+ticket is never approval. A browser may reference only an already staged
+verified consent by its intent ID and digest; the gateway supplies the owner
+from its authenticated session. The issuer's canonical approval and order
+IDs and the exact normalized amount, limit price, direction and leverage
+must match the pinned release, client order and account. Credentials are
+not returned. A held-scope V2 request cannot call legacy balance reconciliation
+or order submission, even when consent is unavailable, an outcome is unknown
+or a receiver rejects it.
+
+Assembly remains blocked: the production matcher has no real private
+ticket-to-canonical-attestation resolver and main starts without a full
+activation provider. The future sink must not be the generic legacy engine
+client. Its approved receiver must independently resolve the exact opaque
+ticket over a reviewed protected boundary using the active release and writer,
+recheck the canonical owner/order/consent and exact normalized terms, reject
+unheld scope and return only a durable bound outcome. No frontend change,
+production route enablement, cancellation, closing, or fresh custody proof
+is supplied by this bridge. The normal HTTP tests use an injected sink to
+test routing and fail-closed behavior, not to claim real transport is ready.

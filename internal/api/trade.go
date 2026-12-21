@@ -23,6 +23,9 @@ type TradeServer struct {
 	*Server
 	Engine *engineclient.Client
 	Ledger *repo.LedgerRepo
+	// StandardOpeningV2 is nil in the standard production registration unless an
+	// independently verified, held-only matcher sink is explicitly provisioned.
+	StandardOpeningV2 *StandardFuturesV2OpeningGateway
 
 	// acctLocks serializes reconcileOrderBalance + order submission per
 	// account. Without this, two orders from the same account placed close
@@ -182,6 +185,8 @@ type tradeOrderRequest struct {
 	SpotMaxPrice    string          `json:"spotMaxPrice,omitempty"`
 	SpotMaxSpend    string          `json:"spotMaxSpend,omitempty"`
 	SpotQuoteBudget json.RawMessage `json:"spotQuoteBudget,omitempty"`
+	V2IntentID      string          `json:"v2IntentId,omitempty"`
+	V2ConsentDigest string          `json:"v2ConsentDigest,omitempty"`
 }
 
 // maxClientOrderIDLen bounds caller-supplied IDs so a client cannot store
@@ -281,6 +286,9 @@ func (s *TradeServer) Order(w http.ResponseWriter, r *http.Request) {
 	req.Market = strings.ToUpper(strings.TrimSpace(req.Market))
 	req.Side = strings.ToUpper(strings.TrimSpace(req.Side))
 	req.Type = strings.ToUpper(strings.TrimSpace(req.Type))
+	if s.routeStandardFuturesV2Opening(w, r, accountID, req) {
+		return
+	}
 	var spotBudget string
 	if req.SpotQuoteBudget != nil {
 		if err := json.Unmarshal(req.SpotQuoteBudget, &spotBudget); err != nil ||
