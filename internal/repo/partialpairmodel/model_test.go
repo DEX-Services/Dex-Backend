@@ -68,13 +68,15 @@ func TestSameContractPoolUsesKnownPrincipalAndSurplusOrder(t *testing.T) {
 	q := testcase("BI2X-BI2XUSD")
 	q.Long.EntryPriceRaw, q.Short.EntryPriceRaw = 100*px, 80*px
 	q.Long.EntryBasisRaw, q.Short.EntryBasisRaw = 100*unit, 80*unit
+	q.Short.RiskRaw, q.Short.WalletLockedRaw = 40*unit, 42*unit
 	q.Pool = Pool{Contract: q.Market, FundedRaw: 100 * unit, PrincipalRaw: 95 * unit, WalletTotalRaw: 95 * unit, WalletLockedRaw: 95 * unit}
 	p, e := Evaluate(q)
 	if e != nil {
 		t.Fatal(e)
 	}
 	if p.Long.PnLRaw != 5*unit || p.Short.PnLRaw != -15*unit || p.PoolAfter.PrincipalRaw != 100*unit ||
-		p.PoolAfter.SurplusRaw != 5*unit || p.PoolAfter.WalletLockedRaw != 105*unit {
+		p.PoolAfter.SurplusRaw != 5*unit || p.PoolAfter.WalletLockedRaw != 105*unit ||
+		p.Short.Residual.RiskRaw != 20*unit || p.Short.Residual.WalletLockedRaw != 21*unit || p.Short.Residual.WalletTotalRaw != 35*unit {
 		t.Fatal("positive cash returned to the wrong backing bucket")
 	}
 }
