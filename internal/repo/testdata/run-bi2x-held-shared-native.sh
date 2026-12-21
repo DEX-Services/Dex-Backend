@@ -165,6 +165,10 @@ if [ "${BITDX_BI2X_PARTIAL_POSTED_AUDIT_NATIVE:-0}" = 1 ]; then
  [ "${BITDX_BI2X_HELD_PARTIAL_PREVIEW_NATIVE:-0}" = 1 ] || exit 2
  psql -f internal/repo/sql/futures_v2_ordinary_partial_posted_audit_v2.sql
 fi
+if [ "${BITDX_BI2X_RESIDUAL_LINEAGE_NATIVE:-0}" = 1 ]; then
+ [ "${BITDX_BI2X_PARTIAL_POSTED_AUDIT_NATIVE:-0}" = 1 ] || exit 2
+ psql -f internal/repo/sql/futures_v2_ordinary_residual_lineage_v2.sql
+fi
 if [ "${BITDX_BI2X_HELD_PUBLICATION_NATIVE:-0}" = 1 ]; then
  [ "${BITDX_BI2X_HELD_CLOSE_NATIVE:-0}" = 1 ] || exit 2
  psql -f internal/repo/sql/futures_v2_ordinary_publication_journal_v1.sql
@@ -248,4 +252,7 @@ else
 fi
 if [ "${BITDX_BI2X_PARTIAL_POSTED_AUDIT_NATIVE:-0}" = 1 ]; then
  psql -f internal/repo/testdata/bi2x_partial_posted_audit_native.sql
+fi
+if [ "${BITDX_BI2X_RESIDUAL_LINEAGE_NATIVE:-0}" = 1 ]; then
+ psql -f internal/repo/testdata/bi2x_residual_lineage_native.sql
 fi
