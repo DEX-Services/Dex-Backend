@@ -57,7 +57,48 @@ type StandardV2OwnedOpeningConfirmation struct {
 	WriterGeneration int64  `json:"writerGeneration"`
 }
 
+type StandardV2OwnedCurrent struct {
+	CheckpointRef    string `json:"checkpointRef"`
+	ReleaseRef       string `json:"releaseRef"`
+	ReleaseEpoch     int64  `json:"releaseEpoch"`
+	WriterGeneration int64  `json:"writerGeneration"`
+}
+
+type standardV2OwnedReadKey struct {
+	CheckpointRef string `json:"checkpointRef"`
+	OrderID       string `json:"orderId"`
+	Account       string `json:"account"`
+	ClientID      string `json:"clientId"`
+}
+type StandardV2OwnedOrderState struct {
+	standardV2OwnedReadKey
+	Side             string `json:"side"`
+	Status           string `json:"status"`
+	PriceRaw         int64  `json:"priceRaw"`
+	QtyRaw           int64  `json:"qtyRaw"`
+	FilledRaw        int64  `json:"filledRaw"`
+	HeldRaw          int64  `json:"heldRaw"`
+	CreatedNS        int64  `json:"createdNS"`
+	Leverage         int64  `json:"leverage"`
+	Version          int64  `json:"version"`
+	WriterGeneration int64  `json:"writerGeneration"`
+	Present          bool   `json:"present"`
+}
+type StandardV2OwnedPlacementState struct {
+	standardV2OwnedReadKey
+	Status           string   `json:"status"`
+	QtyRaw           int64    `json:"qtyRaw"`
+	FilledRaw        int64    `json:"filledRaw"`
+	TradeIDs         []string `json:"tradeIds"`
+	Version          int64    `json:"version"`
+	WriterGeneration int64    `json:"writerGeneration"`
+	Present          bool     `json:"present"`
+}
+
 type StandardV2OwnedReply struct {
+	Current             *StandardV2OwnedCurrent             `json:"current,omitempty"`
+	OwnedOrder          *StandardV2OwnedOrderState          `json:"ownedOrder,omitempty"`
+	Placement           *StandardV2OwnedPlacementState      `json:"placement,omitempty"`
 	OpeningConfirmation *StandardV2OwnedOpeningConfirmation `json:"openingConfirmation,omitempty"`
 	Receipt             *StandardV2OwnedReceipt             `json:"receipt,omitempty"`
 	Outcome             string                              `json:"outcome,omitempty"`
@@ -129,7 +170,8 @@ func (s *StandardV2OwnedAuthorityClient) Dispatch(ctx context.Context, id Standa
 		id.Generation < 1 || id.OrderMode != "LIMIT_GTC" || !standardV2WriterID.MatchString(id.WriterID) || !standardV2WriterLeaseToken.MatchString(id.LeaseToken) {
 		return out, ErrStandardV2WriteInvalid
 	}
-	if in.Operation != "confirmOpening" && (in.CheckpointRef != "" || in.EffectID != "") {
+	read := in.Operation == "assertCurrent" || in.Operation == "readOwnedOrder" || in.Operation == "readPlacement"
+	if (!read && in.Operation != "confirmOpening" && in.CheckpointRef != "") || (in.Operation != "confirmOpening" && in.EffectID != "") {
 		return out, ErrStandardV2WriteInvalid
 	}
 	var approval, account, client, order any
@@ -166,6 +208,19 @@ func (s *StandardV2OwnedAuthorityClient) Dispatch(ctx context.Context, id Standa
 		}
 		payload = in.Payload
 		candidateHash = sha256.Sum256(payload)
+	case "assertCurrent":
+		if in.ApprovalID != "" || in.OrderID != "" || in.Account != "" || in.ClientID != "" || in.Version != 0 || gate != "" ||
+			len(in.Payload) != 0 || !recoveryID.MatchString(in.CheckpointRef) {
+			return out, ErrStandardV2WriteInvalid
+		}
+		client = in.CheckpointRef
+	case "readOwnedOrder", "readPlacement":
+		if in.ApprovalID != "" || in.Version != 0 || gate != "" || len(in.Payload) != 0 || !recoveryID.MatchString(in.CheckpointRef) ||
+			!recoveryID.MatchString(in.Account) || !recoveryClientID.MatchString(in.ClientID) ||
+			in.OrderID != ownedOrderHex(id.Symbol, id.ReleaseRef, in.Account, in.ClientID) {
+			return out, ErrStandardV2WriteInvalid
+		}
+		account, client, order, payload = in.Account, in.ClientID, in.OrderID, []byte(in.CheckpointRef)
 	case "confirmOpening":
 		if in.ApprovalID != "" || in.Account != "" || in.ClientID != "" || in.OrderID != "" || in.Version != 0 || gate != "" ||
 			len(in.Payload) != 0 || !recoveryID.MatchString(in.CheckpointRef) || !strings.HasPrefix(in.EffectID, "book-") || !recoveryHex(strings.TrimPrefix(in.EffectID, "book-")) {
@@ -203,7 +258,13 @@ func (s *StandardV2OwnedAuthorityClient) Dispatch(ctx context.Context, id Standa
 	if len(raw) == 0 || len(raw) > 16384 || !decodeCanonicalRecovery(raw, &out) {
 		return StandardV2OwnedReply{}, ErrStandardV2WriteUnavailable
 	}
-	if in.Operation != "confirmOpening" && out.OpeningConfirmation != nil {
+	if (in.Operation != "confirmOpening" && out.OpeningConfirmation != nil) ||
+		(in.Operation != "assertCurrent" && out.Current != nil) ||
+		(in.Operation != "readOwnedOrder" && out.OwnedOrder != nil) ||
+		(in.Operation != "readPlacement" && out.Placement != nil) {
+		return StandardV2OwnedReply{}, ErrStandardV2WriteUnavailable
+	}
+	if read && (out.Receipt != nil || out.Preparation != nil || out.Outcome != "" || out.OrderID != "" || out.Version != 0) {
 		return StandardV2OwnedReply{}, ErrStandardV2WriteUnavailable
 	}
 	ok := false
@@ -232,6 +293,17 @@ func (s *StandardV2OwnedAuthorityClient) Dispatch(ctx context.Context, id Standa
 			p.CandidateDigest == hex.EncodeToString(candidateHash[:]) && p.EvidenceID == "own-fill-"+p.CandidateDigest &&
 			p.EffectID == "book-"+hex.EncodeToString(effect[:])
 
+	case "assertCurrent":
+		p := out.Current
+		ok = p != nil && p.CheckpointRef == in.CheckpointRef && p.ReleaseRef == id.ReleaseRef && p.ReleaseEpoch == id.ReleaseEpoch && p.WriterGeneration == id.Generation
+	case "readOwnedOrder":
+		p := out.OwnedOrder
+		ok = p != nil && p.standardV2OwnedReadKey == (standardV2OwnedReadKey{in.CheckpointRef, in.OrderID, in.Account, in.ClientID}) &&
+			p.WriterGeneration == id.Generation && validStandardOwnedOrderState(*p)
+	case "readPlacement":
+		p := out.Placement
+		ok = p != nil && p.standardV2OwnedReadKey == (standardV2OwnedReadKey{in.CheckpointRef, in.OrderID, in.Account, in.ClientID}) &&
+			p.WriterGeneration == id.Generation && validStandardOwnedPlacementState(*p)
 	case "confirmOpening":
 		p := out.OpeningConfirmation
 		ok = p != nil && out.Receipt == nil && out.Outcome == "" && out.OrderID == "" && out.Version == 0 && out.Preparation == nil &&
@@ -242,4 +314,52 @@ func (s *StandardV2OwnedAuthorityClient) Dispatch(ctx context.Context, id Standa
 		return StandardV2OwnedReply{}, ErrStandardV2WriteUnavailable
 	}
 	return out, nil
+}
+
+func validStandardOwnedOrderState(p StandardV2OwnedOrderState) bool {
+	if !p.Present {
+		return p.Side == "" && p.Status == "" && p.PriceRaw == 0 && p.QtyRaw == 0 && p.FilledRaw == 0 && p.HeldRaw == 0 && p.CreatedNS == 0 && p.Leverage == 0 && p.Version == 0
+	}
+	if p.Side != "LONG" && p.Side != "SHORT" || p.PriceRaw < 1 || p.QtyRaw < 1 || p.FilledRaw < 0 || p.FilledRaw > p.QtyRaw ||
+		p.HeldRaw < 0 || p.CreatedNS < 1 || p.Leverage < 1 || p.Leverage > 100 || p.Version < 1 {
+		return false
+	}
+	switch p.Status {
+	case "PENDING", "OPEN":
+		return p.FilledRaw == 0 && p.HeldRaw > 0
+	case "PARTIALLY_FILLED":
+		return p.FilledRaw > 0 && p.FilledRaw < p.QtyRaw && p.HeldRaw > 0
+	case "FILLED":
+		return p.FilledRaw == p.QtyRaw && p.HeldRaw == 0
+	case "CANCELLED":
+		return p.FilledRaw < p.QtyRaw && p.HeldRaw == 0
+	}
+	return false
+}
+func validStandardOwnedPlacementState(p StandardV2OwnedPlacementState) bool {
+	if p.TradeIDs == nil || len(p.TradeIDs) > 256 {
+		return false
+	}
+	if !p.Present {
+		return p.Status == "" && p.QtyRaw == 0 && p.FilledRaw == 0 && len(p.TradeIDs) == 0 && p.Version == 0
+	}
+	if p.QtyRaw < 1 || p.FilledRaw < 0 || p.FilledRaw > p.QtyRaw || p.Version < 1 || int64(len(p.TradeIDs)) != p.Version-1 {
+		return false
+	}
+	seen := make(map[string]bool, len(p.TradeIDs))
+	for _, id := range p.TradeIDs {
+		if !recoveryID.MatchString(id) || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	switch p.Status {
+	case "OPEN":
+		return p.FilledRaw == 0 && len(p.TradeIDs) == 0
+	case "PARTIALLY_FILLED":
+		return p.FilledRaw > 0 && p.FilledRaw < p.QtyRaw && len(p.TradeIDs) > 0
+	case "FILLED":
+		return p.FilledRaw == p.QtyRaw && len(p.TradeIDs) > 0
+	}
+	return false
 }

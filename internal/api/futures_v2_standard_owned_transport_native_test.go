@@ -173,6 +173,35 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	if os.Getenv("BITDX_NATIVE_OPENING_RESOLVER_HTTP") == "1" {
 		nativeCheckOpeningResolver(t, ctx, admin, srv, client, other, otherClient, maker, tkt(maker.ApprovalID), writer, token, gen, true)
 	}
+	ownedOpening := os.Getenv("BITDX_NATIVE_OWNED_OPENING_SETTLEMENT") == "1"
+	const nativeCheckpoint = "fixture-owned-checkpoint"
+	ownRead := func(op string, r repo.StandardV2OwnedRequest) repo.StandardV2OwnedRequest {
+		return repo.StandardV2OwnedRequest{Operation: op, Symbol: symbol, OrderID: r.OrderID, Account: r.Account, ClientID: r.ClientID, CheckpointRef: nativeCheckpoint}
+	}
+	current := repo.StandardV2OwnedRequest{Operation: "assertCurrent", Symbol: symbol, CheckpointRef: nativeCheckpoint}
+	if ownedOpening {
+		r := use(srv, client, current, "", gen, nil, 200).Current
+		if r == nil || r.ReleaseRef != release || r.ReleaseEpoch != ep || r.WriterGeneration != gen || r.CheckpointRef != nativeCheckpoint {
+			t.Fatal("native writer scope was not proven", r)
+		}
+		wrongCP := current
+		wrongCP.CheckpointRef = "unapproved-book-checkpoint"
+		use(srv, client, wrongCP, "", gen, nil, 409)
+		use(other, otherClient, current, "", gen, nil, 403)
+		use(srv, client, current, "", gen-1, nil, 409)
+		absentOwner := use(srv, client, ownRead("readOwnedOrder", maker), "", gen, nil, 200).OwnedOrder
+		absentPlacement := use(srv, client, ownRead("readPlacement", maker), "", gen, nil, 200).Placement
+		if absentOwner == nil || absentOwner.Present || absentOwner.OrderID != maker.OrderID ||
+			absentPlacement == nil || absentPlacement.Present || absentPlacement.TradeIDs == nil || len(absentPlacement.TradeIDs) != 0 {
+			t.Fatal("native scoped absence not authoritative", absentOwner, absentPlacement)
+		}
+		spoof := ownRead("readOwnedOrder", maker)
+		spoof.Account = taker.Account
+		use(srv, client, spoof, "", gen, nil, 400)
+		spoof = ownRead("readPlacement", maker)
+		spoof.ClientID = taker.ClientID
+		use(srv, client, spoof, "", gen, nil, 400)
+	}
 	fresh := use(srv, client, maker, tkt(maker.ApprovalID), gen, nil, 200)
 	retry := use(srv, client, maker, tkt(maker.ApprovalID), gen, nil, 200)
 	makerDigest := sha256.Sum256(maker.Payload)
@@ -180,6 +209,14 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 		fresh.Receipt.EffectID != retry.Receipt.EffectID || fresh.Receipt.WriterEpoch != gen || retry.Receipt.WriterEpoch != gen ||
 		fresh.Receipt.CommandDigest != hex.EncodeToString(makerDigest[:]) || retry.Receipt.CommandDigest != fresh.Receipt.CommandDigest {
 		t.Fatal("native owned admission retry did not return same receipt")
+	}
+	if ownedOpening {
+		pending := use(srv, client, ownRead("readOwnedOrder", maker), "", gen, nil, 200).OwnedOrder
+		if pending == nil || !pending.Present || pending.Status != "PENDING" || pending.Version != 1 ||
+			pending.Side != "LONG" || pending.QtyRaw != 200000000 || pending.FilledRaw != 0 || pending.HeldRaw < 1 || pending.CreatedNS < 1 {
+			t.Fatal("admitted custody not shown as exact pending order", pending)
+		}
+		use(srv, client, ownRead("readPlacement", maker), "", gen, nil, 409)
 	}
 	seal := func(in repo.StandardV2OwnedRequest, v int64) repo.StandardV2OwnedRequest {
 		return repo.StandardV2OwnedRequest{Operation: "seal", Symbol: symbol, OrderID: in.OrderID, Account: in.Account, ClientID: in.ClientID, Version: v}
@@ -228,7 +265,6 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	use(srv, client, req, "", gen, nil, 409)
 	// The role-guarded proof route did not execute the fill. Exercise the
 	// existing canonical wallet as the fixture's independent effect owner.
-	ownedOpening := os.Getenv("BITDX_NATIVE_OWNED_OPENING_SETTLEMENT") == "1"
 	confirm := repo.StandardV2OwnedRequest{Operation: "confirmOpening", Symbol: symbol, CheckpointRef: m.Scope.Checkpoint, EffectID: p.EffectID}
 	if ownedOpening {
 		use(srv, client, confirm, "", gen, nil, 409)
@@ -341,6 +377,19 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 		t.Fatal("taker seal not canonical")
 	}
 	if ownedOpening {
+		readBook := func() {
+			t.Helper()
+			owner := use(srv, client, ownRead("readOwnedOrder", maker), "", gen, nil, 200).OwnedOrder
+			original := use(srv, client, ownRead("readPlacement", maker), "", gen, nil, 200).Placement
+			closed := use(srv, client, ownRead("readPlacement", taker), "", gen, nil, 200).Placement
+			if owner == nil || !owner.Present || owner.Status != "PARTIALLY_FILLED" || owner.FilledRaw != 100000000 || owner.Version != 2 ||
+				original == nil || !original.Present || original.Status != "OPEN" || original.FilledRaw != 0 || original.Version != 1 ||
+				len(original.TradeIDs) != 0 || closed == nil || !closed.Present || closed.Status != "FILLED" ||
+				closed.FilledRaw != 100000000 || closed.Version != 2 || len(closed.TradeIDs) != 1 || closed.TradeIDs[0] != "native-owned-http-trade" {
+				t.Fatal("canonical owned current and sealed original states not separated", owner, original, closed)
+			}
+		}
+		readBook()
 		result := use(srv, client, confirm, "", gen, nil, 200).OpeningConfirmation
 		if result == nil || result.WriterGeneration != gen || result.EvidenceID != p.EvidenceID ||
 			result.CandidateDigest != p.CandidateDigest || result.TradeID != "native-owned-http-trade" {
@@ -381,6 +430,7 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 			if cold == nil || *cold != *result {
 				t.Fatal("cold opening confirmation changed immutable receipt", cold)
 			}
+			readBook()
 		}
 		t.Log("native exact owned opening confirmation requires current wallet writer, canonical audited receipt and committed outbox")
 	}
@@ -403,6 +453,16 @@ func TestNativeCanonicalFuturesV2OwnedTransport(t *testing.T) {
 	if ownedOpening {
 		use(restarted, restartedClient, confirm, "", gen, nil, 409)
 		use(restarted, restartedClient, confirm, "", gen+1, nil, 409)
+		use(restarted, restartedClient, current, "", gen, nil, 409)
+		if r := use(restarted, restartedClient, current, "", gen+1, nil, 200).Current; r == nil || r.WriterGeneration != gen+1 {
+			t.Fatal("successor current lease not reflected", r)
+		}
+		for _, order := range []repo.StandardV2OwnedRequest{maker, taker} {
+			if r := use(restarted, restartedClient, ownRead("readPlacement", order), "", gen+1, nil, 200).Placement; r == nil || !r.Present || r.WriterGeneration != gen+1 {
+				t.Fatal("successor exact sealed placement unavailable", r)
+			}
+		}
+		t.Log("native exact Book readers separate pending, live partial hold, and original immutable placement; cold restart and fenced successor verified")
 		got := nativeGatewayFixtureExecute(t, ctx, restartedClient, restarted.URL, writer, nextToken, gen+1, openingCmd)
 		if !got.Replayed || got.WriterEpoch != openingInitial.WriterEpoch || got.CommandDigest != openingInitial.CommandDigest {
 			t.Fatal("successor did not recover original opening receipt", got)

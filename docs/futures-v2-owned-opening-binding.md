@@ -367,3 +367,15 @@ durable wallet outbox must agree. Absence, merely prepared status, a different
 writer generation and other mismatch fail closed, not as permission to rematch.
 A successor relies on independently verified signed recovery instead. This
 confirms committed wallet outbox lineage, not an external Kafka acknowledgement.
+
+The same optional migration adds narrowly scoped `assertCurrent`,
+`readOwnedOrder`, and `readPlacement`. The wallet checks the current
+database-clock lease and current checkpoint; owner reads also require the
+exact deterministic order ID for the authenticated account and client ID.
+A successful missing result carries explicit `present:false` plus scoped
+identity; an HTTP 404, expired writer, or incomplete prior placement is not
+such a result. Before sealing, a new reserve is PENDING, not an offer to
+restore into a fresh Book. The current order may change after execution,
+but original placement status and trade IDs are derived only through its
+immutable seal version and exact audited fill lineage. The route grants no
+new wallet, Kafka, funding, or V1 cutover permissions.
