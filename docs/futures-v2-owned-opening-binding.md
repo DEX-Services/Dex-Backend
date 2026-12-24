@@ -388,3 +388,49 @@ restore into a fresh Book. The current order may change after execution,
 but original placement status and trade IDs are derived only through its
 immutable seal version and exact audited fill lineage. The route grants no
 new wallet, Kafka, funding, or V1 cutover permissions.
+
+### Optional same-transaction ordinary stock close publication
+
+For a **fresh** canonical ordinary stock paired-close scope, the separately
+reviewed wallet-owner SQL `futures_v2_ordinary_atomic_close_publication_v1.sql`
+installs explicitly after the existing approved paired-close, publication
+journal, transport and close-publication migrations. It refuses installation
+over any prior non-BI2X close receipts, close audits or close events. No
+history is deleted, no grants are created, and no automatic startup installs
+this schema. BI2X keeps its separate policy.
+
+The already implemented approved whole-lot, voluntary, zero-closing-fee
+executor inserts the native receipt with actual locked/computed posting
+values. Its receipt trigger binds the original transaction ID and current
+scoped publication grant. Only after the actual audited close has executed
+the native cash/lot postings does the approved close audit trigger invoke
+the existing canonical v1 event formatter and journal intake. A same-XID
+marker, exact native receipt/audit/proof lineage, existing current writer
+lease and approved publication destination are required. The controlled
+normal executor leaves the constraint checks deferred: the end-of-transaction
+check rechecks the same publication grant, publisher role/dispatch privilege
+and exact immutable event/cursor alongside existing custody and consent
+checks. This is not proof against arbitrary transaction-control statements
+or a wall-clock guarantee at the irrevocable commit instant. Missing/expired
+grant, incomplete lineage or any other settlement failure rolls back custody,
+receipt, audit, event and cursor together. Original effect replay takes the
+existing read-only receipt branch and never re-runs capture or recreates
+event bytes.
+
+This is the existing `owned-closing-receipt` wire format, not a new
+fee-bearing or partial/mixed close format. It publishes no account identity,
+no new economic data, and no broker acknowledgement. Kafka delivery,
+independent recipient evidence and the actual deployment authority remain
+separate. Existing historical reconciliation test semantics are unchanged;
+the new atomic path does not backfill a historical close.
+
+Future disposable native verification may select
+`BITDX_NATIVE_APPROVED_CLOSE_ATOMIC_JOURNAL=1` alongside the existing
+approved paired-close fixture selector, rather than
+`BITDX_NATIVE_APPROVED_CLOSE_JOURNAL=1`. The exact already-staged close
+must refuse before destination grant, then commit the same effect and one
+original event only after a separately provisioned synthetic grant. The
+fixture checks same-transaction row identities and original bytes, rollback
+of an expired approval/unfunded close, exact cold replay and the existing
+independent synthetic receipt acknowledgement path. This selector is test
+source only until separately run in an approved disposable database.

@@ -128,6 +128,16 @@ func runNativeApprovedPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 		dsns[v.mode] = fmt.Sprintf("host=127.0.0.1 port=%d dbname=%s user=%s password=%s sslmode=verify-full sslrootcert=%s",
 			admin.Config().ConnConfig.Port, admin.Config().ConnConfig.Database, v.role, password, filepath.Join(root, "server.crt"))
 	}
+	atomicJournal := os.Getenv("BITDX_NATIVE_APPROVED_CLOSE_ATOMIC_JOURNAL") == "1"
+	legacyJournal := os.Getenv("BITDX_NATIVE_APPROVED_CLOSE_JOURNAL") == "1"
+	if atomicJournal && legacyJournal {
+		t.Fatal("choose one close publication fixture")
+	}
+	var atomicFixture *nativeCloseJournalFixture
+	if atomicJournal {
+		f := prepareNativeApprovedCloseJournal(t, ctx, admin, root, true)
+		atomicFixture = &f
+	}
 	start := func(certURI string) (*httptest.Server, *http.Client) {
 		t.Helper()
 		var acts StandardV2CloseActions
@@ -235,8 +245,24 @@ func runNativeApprovedPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 	}
 	use(server, client, StandardV2OwnedCloseConfirmPath, conf, nativeBookLease, 409, nil) // pending is not absent
 	cmd := wallet.Command{Version: wallet.Version, Kind: "execute", EffectID: staged.EffectID, Symbol: scope.Symbol, EvidenceID: staged.EvidenceID}
+	var witness nativeAtomicCloseJournalWitness
+	if atomicFixture != nil {
+		// No destination grant: the actual authorized close must refuse,
+		// retain both original lots and leave no wallet/audit/outbox effect.
+		use(server, client, StandardV2OwnedCloseExecutePath, cmd, nativeBookLease, 409, nil)
+		assertNoNativeAtomicClosePublication(t, ctx, admin, cmd.EffectID)
+		var lots int
+		if e = admin.QueryRow(ctx, "SELECT count(*) FROM bitdx_v2_authority.ordinary_position_holds_v1 WHERE lot_id IN ($1,$2)",
+			c.Pair.Long.LotID, c.Pair.Short.LotID).Scan(&lots); e != nil || lots != 2 {
+			t.Fatal("ungranted publication changed the original lots", e)
+		}
+		grantNativeApprovedCloseJournal(t, ctx, admin)
+	}
 	var applied repo.StandardV2CloseExecuteReply
 	use(server, client, StandardV2OwnedCloseExecutePath, cmd, nativeBookLease, 200, &applied)
+	if atomicFixture != nil {
+		witness = readNativeAtomicClosePublication(t, ctx, admin, cmd.EffectID, applied.CommandDigest)
+	}
 	if applied.Receipt.Replayed || applied.WriterEpoch != 7 {
 		t.Fatal("unexpected first close receipt", applied)
 	}
@@ -257,13 +283,25 @@ func runNativeApprovedPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 	earlyDigest := sha256.Sum256(earlyRaw)
 	var earlyProof repo.StandardV2ClosePrepareReply
 	use(server, client, StandardV2OwnedClosePreparePath, repo.StandardV2ClosePrepareRequest{Candidate: earlyRaw, CandidateDigest: hex.EncodeToString(earlyDigest[:]), Approval: earlyWire, ApprovalSignature: earlySig}, nativeBookLease, 200, &earlyProof)
-	waitTx, e := admin.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+	waitPool := admin
+	if atomicFixture != nil {
+		// The atomic contract requires the actual authenticated executor,
+		// not a privileged session that uses SET ROLE for a synthetic call.
+		waitPool, e = pgxpool.New(ctx, dsns["execute"])
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer waitPool.Close()
+	}
+	waitTx, e := waitPool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer waitTx.Rollback(ctx)
-	if _, e = waitTx.Exec(ctx, "SET LOCAL ROLE bitdx_futures_v2_close_executor"); e != nil {
-		t.Fatal(e)
+	if atomicFixture == nil {
+		if _, e = waitTx.Exec(ctx, "SET LOCAL ROLE bitdx_futures_v2_close_executor"); e != nil {
+			t.Fatal(e)
+		}
 	}
 	leaseHash := sha256.Sum256([]byte(nativeBookLease))
 	earlyCmd, _ := json.Marshal(wallet.Command{Version: wallet.Version, Kind: "execute", EffectID: earlyProof.EffectID, Symbol: scope.Symbol, EvidenceID: earlyProof.EvidenceID})
@@ -310,6 +348,10 @@ func runNativeApprovedPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 		}
 	}
 	check()
+	if atomicFixture != nil {
+		assertNoNativeAtomicClosePublication(t, ctx, admin, earlyProof.EffectID)
+		assertNoNativeAtomicClosePublication(t, ctx, admin, unfundPrep.EffectID)
+	}
 	restart := exec.CommandContext(ctx, filepath.Join(pg, "pg_ctl"), "-D", filepath.Join(root, "data"), "-l", filepath.Join(root, "pg.log"), "-m", "fast", "-w", "restart")
 	if out, e := restart.CombinedOutput(); e != nil {
 		t.Fatalf("disposable close DB restart: %v %s", e, out)
@@ -327,8 +369,14 @@ func runNativeApprovedPairedClose(t *testing.T, ctx context.Context, admin *pgxp
 		t.Fatal("cold confirmation changed", cold, sealed)
 	}
 	check()
-	if os.Getenv("BITDX_NATIVE_APPROVED_CLOSE_JOURNAL") == "1" {
-		runNativeApprovedCloseJournal(t, ctx, admin, root, staged.EffectID, unfundPrep.EffectID, applied.CommandDigest, sealed)
+	if atomicFixture != nil {
+		coldWitness := readNativeAtomicClosePublication(t, ctx, admin, cmd.EffectID, applied.CommandDigest)
+		if !bytes.Equal(coldWitness.wire, witness.wire) || coldWitness.tx != witness.tx {
+			t.Fatal("cold close retry changed original atomic event bytes or witness")
+		}
+	}
+	if legacyJournal || atomicFixture != nil {
+		runNativeApprovedCloseJournal(t, ctx, admin, root, staged.EffectID, unfundPrep.EffectID, applied.CommandDigest, sealed, atomicFixture)
 		check()
 	}
 	t.Log("signed independent paired consent native PASS: +30/-10, exact 20 BTC prefund draw, unfunded 40 leaves both lots and ETH untouched, cold exact replay retains original nanosecond receipt")

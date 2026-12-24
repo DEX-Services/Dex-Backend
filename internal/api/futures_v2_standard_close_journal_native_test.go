@@ -27,18 +27,25 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Called only by the already verified disposable signed paired-close fixture.
-func runNativeApprovedCloseJournal(t *testing.T, ctx context.Context, admin *pgxpool.Pool, root, effect, unfunded, digestHex string, sealed repo.StandardV2CloseConfirmReply) {
+// These fixtures run only through the existing disposable native test. The
+// atomic variant creates the private catalog before close, never stages a
+// previously committed close, and uses the same publication transport.
+const (
+	nativeCloseJournalDest  = "isolated-verified-close-recipient"
+	nativeCloseJournalURI   = "spiffe://fixture.local/close-publisher"
+	nativeCloseJournalToken = "disposable-canonical-close-publisher-grant"
+)
+
+type nativeCloseJournalFixture struct{ dsn string }
+
+func prepareNativeApprovedCloseJournal(t *testing.T, ctx context.Context, admin *pgxpool.Pool, root string, atomic bool) nativeCloseJournalFixture {
 	t.Helper()
-	const dest, uri = "isolated-verified-close-recipient", "spiffe://fixture.local/close-publisher"
-	const token = "disposable-canonical-close-publisher-grant"
-	const externalRef = "isolated-independently-verified-close-ack"
-	pg := os.Getenv("BITDX_LAB_PG_BIN")
-	if pg == "" {
-		pg = "/Library/PostgreSQL/18/bin"
+	names := []string{"futures_v2_ordinary_owned_authority_v1.sql", "futures_v2_ordinary_publication_journal_v1.sql",
+		"futures_v2_ordinary_publication_transport_v1.sql", "futures_v2_ordinary_close_publication_v1.sql"}
+	if atomic {
+		names = append(names, "futures_v2_ordinary_atomic_close_publication_v1.sql")
 	}
-	for _, name := range []string{"futures_v2_ordinary_owned_authority_v1.sql", "futures_v2_ordinary_publication_journal_v1.sql",
-		"futures_v2_ordinary_publication_transport_v1.sql", "futures_v2_ordinary_close_publication_v1.sql"} {
+	for _, name := range names {
 		raw, e := os.ReadFile(filepath.Join("../repo/sql", name))
 		if e != nil {
 			t.Fatal(e)
@@ -56,43 +63,107 @@ func runNativeApprovedCloseJournal(t *testing.T, ctx context.Context, admin *pgx
 		repo.StandardV2PublicationRole, pass, repo.StandardV2PublicationRole, repo.StandardV2PublicationRole)); e != nil {
 		t.Fatal("disposable journal role creation failed")
 	}
-	hash := sha256.Sum256([]byte(token))
+	return nativeCloseJournalFixture{dsn: fmt.Sprintf("host=127.0.0.1 port=%d dbname=%s user=%s password=%s sslmode=verify-full sslrootcert=%s",
+		admin.Config().ConnConfig.Port, admin.Config().ConnConfig.Database, repo.StandardV2PublicationRole, pass, filepath.Join(root, "server.crt"))}
+}
+
+func grantNativeApprovedCloseJournal(t *testing.T, ctx context.Context, admin *pgxpool.Pool) {
+	t.Helper()
+	hash := sha256.Sum256([]byte(nativeCloseJournalToken))
 	if _, e := admin.Exec(ctx, "INSERT INTO bitdx_v2_authority.ordinary_publication_grants_v1 VALUES($1,31,$2,$3,$4,7,$5,'disposable-close-publisher-approved',clock_timestamp()+interval '2 minutes',true)",
-		nativeBookRelease, nativeBookSymbol, dest, repo.StandardV2PublicationRole, hash[:]); e != nil {
+		nativeBookRelease, nativeBookSymbol, nativeCloseJournalDest, repo.StandardV2PublicationRole, hash[:]); e != nil {
 		t.Fatal(e)
 	}
-	stage := func(id string, digest []byte, want bool) {
-		t.Helper()
-		tx, e := admin.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+}
+
+func assertNoNativeAtomicClosePublication(t *testing.T, ctx context.Context, admin *pgxpool.Pool, effect string) {
+	t.Helper()
+	var any bool
+	if e := admin.QueryRow(ctx, `SELECT EXISTS(SELECT FROM bitdx_v2_authority.ordinary_paired_close_receipts_v1 WHERE effect_id=$1)
+	 OR EXISTS(SELECT FROM bitdx_v2_authority.ordinary_close_wallet_postings_v1 WHERE effect_id=$1)
+	 OR EXISTS(SELECT FROM bitdx_v2_authority.ordinary_approved_close_audit_v1 WHERE effect_id=$1)
+	 OR EXISTS(SELECT FROM bitdx_v2_authority.ordinary_close_publication_tx_v1 WHERE effect_id=$1)
+	 OR EXISTS(SELECT FROM bitdx_v2_authority.ordinary_publication_lineage_v2 WHERE effect_id=$1)
+	 OR EXISTS(SELECT FROM bitdx_v2_authority.ordinary_publication_events_v1 WHERE effect_id=$1)`, effect).Scan(&any); e != nil || any {
+		t.Fatal("refused close retained custody or publication artifacts", e)
+	}
+}
+
+type nativeAtomicCloseJournalWitness struct {
+	wire []byte
+	tx   string
+}
+
+func readNativeAtomicClosePublication(t *testing.T, ctx context.Context, admin *pgxpool.Pool, effect, digestHex string) nativeAtomicCloseJournalWitness {
+	t.Helper()
+	var out nativeAtomicCloseJournalWitness
+	var eventDigest, walletDigest []byte
+	var dispatch, staged, acknowledged int64
+	var sameInsert bool
+	e := admin.QueryRow(ctx, `SELECT e.event_bytes,e.event_digest,e.wallet_digest,e.dispatch_no,m.tx_id::text,cur.staged,cur.acknowledged,
+	 e.xmin=r.xmin AND e.xmin=m.xmin AND e.xmin=a.xmin
+	 FROM bitdx_v2_authority.ordinary_publication_events_v1 e
+	 JOIN bitdx_v2_authority.ordinary_close_publication_tx_v1 m USING(effect_id)
+	 JOIN bitdx_v2_authority.ordinary_paired_close_receipts_v1 r USING(effect_id)
+	 JOIN bitdx_v2_authority.ordinary_approved_close_audit_v1 a USING(effect_id)
+	 JOIN bitdx_v2_authority.ordinary_publication_cursor_v1 cur ON (cur.release_ref,cur.release_epoch,cur.symbol)=(e.release_ref,e.release_epoch,e.symbol)
+	 WHERE e.effect_id=$1`, effect).Scan(&out.wire, &eventDigest, &walletDigest, &dispatch, &out.tx, &staged, &acknowledged, &sameInsert)
+	hash := sha256.Sum256(out.wire)
+	if e != nil || !sameInsert || out.tx == "" || dispatch != 1 || staged != 1 || acknowledged != 0 ||
+		len(out.wire) == 0 || !bytes.Equal(hash[:], eventDigest) || hex.EncodeToString(walletDigest) != digestHex {
+		t.Fatal("original close transaction did not contain exact publication", e)
+	}
+	return out
+}
+
+func runNativeApprovedCloseJournal(t *testing.T, ctx context.Context, admin *pgxpool.Pool, root, effect, unfunded, digestHex string, sealed repo.StandardV2CloseConfirmReply, atomic *nativeCloseJournalFixture) {
+	t.Helper()
+	const dest, uri, token = nativeCloseJournalDest, nativeCloseJournalURI, nativeCloseJournalToken
+	const externalRef = "isolated-independently-verified-close-ack"
+	pg := os.Getenv("BITDX_LAB_PG_BIN")
+	if pg == "" {
+		pg = "/Library/PostgreSQL/18/bin"
+	}
+	changed := sha256.Sum256([]byte("not-wallet-command"))
+	var dsn string
+	if atomic != nil {
+		dsn = atomic.dsn
+		readNativeAtomicClosePublication(t, ctx, admin, effect, digestHex)
+		assertNoNativeAtomicClosePublication(t, ctx, admin, unfunded)
+	} else {
+		legacy := prepareNativeApprovedCloseJournal(t, ctx, admin, root, false)
+		dsn = legacy.dsn
+		grantNativeApprovedCloseJournal(t, ctx, admin)
+		stage := func(id string, digest []byte, want bool) {
+			t.Helper()
+			tx, e := admin.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer tx.Rollback(ctx)
+			var n int64
+			e = tx.QueryRow(ctx, "SELECT bitdx_v2_authority.stage_ordinary_publication_v1($1,31,$2,$3,$4)", nativeBookRelease, nativeBookSymbol, id, digest).Scan(&n)
+			if !want {
+				var p *pgconn.PgError
+				if !errors.As(e, &p) || p.Code != "P8701" {
+					t.Fatal("uncommitted or altered close publication not denied", e)
+				}
+				return
+			}
+			if e != nil || n != 1 || tx.Commit(ctx) != nil {
+				t.Fatal("same exact closing wallet effect did not stage once", n, e)
+			}
+		}
+		digest, e := hex.DecodeString(digestHex)
 		if e != nil {
 			t.Fatal(e)
 		}
-		defer tx.Rollback(ctx)
-		var n int64
-		e = tx.QueryRow(ctx, "SELECT bitdx_v2_authority.stage_ordinary_publication_v1($1,31,$2,$3,$4)", nativeBookRelease, nativeBookSymbol, id, digest).Scan(&n)
-		if !want {
-			var p *pgconn.PgError
-			if !errors.As(e, &p) || p.Code != "P8701" {
-				t.Fatal("uncommitted or altered close publication not denied", e)
-			}
-			return
-		}
-		if e != nil || n != 1 || tx.Commit(ctx) != nil {
-			t.Fatal("same exact closing wallet effect did not stage once", n, e)
-		}
+		stage(effect, changed[:], false)
+		stage(unfunded, digest, false)
+		stage(effect, digest, true)
+		stage(effect, digest, true)
 	}
-	digest, e := hex.DecodeString(digestHex)
-	if e != nil {
-		t.Fatal(e)
-	}
-	changed := sha256.Sum256([]byte("not-wallet-command"))
-	stage(effect, changed[:], false)
-	stage(unfunded, digest, false)
-	stage(effect, digest, true)
-	stage(effect, digest, true)
 
-	dsn := fmt.Sprintf("host=127.0.0.1 port=%d dbname=%s user=%s password=%s sslmode=verify-full sslrootcert=%s",
-		admin.Config().ConnConfig.Port, admin.Config().ConnConfig.Database, repo.StandardV2PublicationRole, pass, filepath.Join(root, "server.crt"))
 	start := func() (*httptest.Server, *http.Client) {
 		t.Helper()
 		a, e := repo.NewStandardV2PublicationAuthority(ctx, dsn, repo.StandardV2WriteScope{ReleaseRef: nativeBookRelease, Epoch: 31, SymbolsCSV: nativeBookSymbol})
