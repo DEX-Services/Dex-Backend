@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/dex/dex-backend/internal/repo"
 )
@@ -29,9 +31,15 @@ type StandardFuturesV2GatewayRelease struct {
 }
 
 type StandardFuturesV2GatewayBinding struct {
+	// Release is the exact reviewed binding identity, not independent evidence
+	// by itself. The provider still must verify all runtime authorities.
+	Release StandardFuturesV2GatewayRelease
 	Issuer  StandardFuturesV2OpeningIssuer
 	Opening StandardFuturesV2OpeningSink
 	Cancel  StandardFuturesV2CancelSink
+	// Close must release only resources owned by this binding, including on
+	// partial preparation failure. It must be nil-safe for partial resources.
+	Close func()
 }
 
 // StandardFuturesV2GatewayProvider must verify independently approved exact
@@ -87,9 +95,12 @@ func ConfigureStandardFuturesV2Gateway(ctx context.Context, s *TradeServer, c St
 	if e != nil {
 		return e
 	}
-	if s.standardV2AllHeld || s.standardV2Held != nil || s.StandardOpeningV2 != nil || s.StandardCancelV2 != nil {
+	if s.standardV2Registered || s.standardV2Closed.Load() || s.standardV2AllHeld || s.standardV2Held != nil || s.StandardOpeningV2 != nil || s.StandardCancelV2 != nil {
 		return errors.New("standard Futures V2 trade registration is immutable")
 	}
+	// Even off is an irreversible registration decision for this instance.
+	// A denied wired attempt cannot be retried on the same server.
+	s.standardV2Registered = true
 	if len(symbols) == 0 {
 		return nil
 	}
@@ -106,11 +117,22 @@ func ConfigureStandardFuturesV2Gateway(ctx context.Context, s *TradeServer, c St
 	if c.Mode == "held" {
 		return nil
 	}
-	if p == nil {
+	if nilGatewayDependency(p) || ctx == nil || ctx.Err() != nil {
 		return errors.New("approved held Futures V2 gateway provider unavailable")
 	}
 	b, e := p.BindVerifiedHeldGateway(ctx, c)
-	if e != nil || b.Issuer == nil || b.Opening == nil || b.Cancel == nil {
+	var closeOwned func()
+	if b.Close != nil {
+		closeOwned = sync.OnceFunc(b.Close)
+	}
+	accepted := false
+	defer func() {
+		if !accepted && closeOwned != nil {
+			closeOwned()
+		}
+	}()
+	if e != nil || ctx.Err() != nil || b.Release != c || closeOwned == nil ||
+		nilGatewayDependency(b.Issuer) || nilGatewayDependency(b.Opening) || nilGatewayDependency(b.Cancel) {
 		return errors.New("approved held Futures V2 gateway binding unavailable")
 	}
 	open, e := NewStandardFuturesV2OpeningGateway(StandardFuturesV2OpeningConfig{Enabled: true, SymbolsCSV: c.SymbolsCSV, ReleaseRef: c.ReleaseRef, ReleaseEpoch: c.ReleaseEpoch}, b.Issuer, b.Opening)
@@ -121,8 +143,41 @@ func ConfigureStandardFuturesV2Gateway(ctx context.Context, s *TradeServer, c St
 	if e != nil {
 		return e
 	}
+	if ctx.Err() != nil {
+		return errors.New("approved held Futures V2 gateway binding unavailable")
+	}
 	s.StandardOpeningV2, s.StandardCancelV2 = open, cancel
+	s.standardV2Close = closeOwned
+	accepted = true
 	return nil
+}
+
+// nilGatewayDependency rejects interface values containing a nil pointer or
+// function as well as the nil interface. It is not a runtime authority check.
+func nilGatewayDependency(v any) bool {
+	if v == nil {
+		return true
+	}
+	x := reflect.ValueOf(v)
+	switch x.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return x.IsNil()
+	default:
+		return false
+	}
+}
+
+// CloseStandardFuturesV2Gateway is the shutdown counterpart to immutable
+// startup registration. Retain the held map and never restore legacy routes.
+// Call it after the server stops accepting work; in-flight operations still
+// depend on the underlying provider's cancellation and transaction fencing.
+func (s *TradeServer) CloseStandardFuturesV2Gateway() {
+	if s == nil || s.standardV2Closed.Swap(true) {
+		return
+	}
+	if s.standardV2Close != nil {
+		s.standardV2Close()
+	}
 }
 
 func (s *TradeServer) holdsStandardV2(symbol, market string) bool {

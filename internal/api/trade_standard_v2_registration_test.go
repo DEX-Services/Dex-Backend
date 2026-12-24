@@ -54,6 +54,8 @@ func TestTradeStandardFuturesV2MainMutationRoutes(t *testing.T) {
 						t.Fatal("registration altered exact reviewed context", request)
 					}
 					b := StandardFuturesV2GatewayBinding{
+						Release: request,
+						Close:   func() {},
 						Issuer: testOpeningIssuer(func(_ context.Context, in repo.StandardV2GatewayIssueRequest) (repo.StandardV2GatewayIssuedTicket, error) {
 							if in.Account != testOpeningAccount || in.IntentID != "independent-intent" {
 								return repo.StandardV2GatewayIssuedTicket{}, repo.ErrStandardV2WriteConflict
@@ -119,6 +121,101 @@ func TestTradeStandardFuturesV2MainMutationRoutes(t *testing.T) {
 			}
 			if (mode == "verified transport fixture" || mode == "incomplete provider") && binds != 1 {
 				t.Fatal("must bind complete exact dependency set once")
+			}
+		})
+	}
+}
+
+func TestStandardFuturesV2GatewayRegistrationLifecycle(t *testing.T) {
+	c := StandardFuturesV2GatewayRelease{Version: 1, Mode: "wired", ReleaseRef: testOpeningRelease,
+		ReleaseEpoch: 11, SymbolsCSV: testOpeningSymbol, OperatorApprovalRef: "external-reviewed"}
+	// Off is a final configuration for this instance; later admission is
+	// never an implicit activation or a retry.
+	off := &TradeServer{}
+	if e := ConfigureStandardFuturesV2Gateway(context.Background(), off, StandardFuturesV2GatewayRelease{}, nil); e != nil {
+		t.Fatal(e)
+	}
+	bindCalls := 0
+	shouldNotBind := standardV2GatewayProviderFunc(func(context.Context, StandardFuturesV2GatewayRelease) (StandardFuturesV2GatewayBinding, error) {
+		bindCalls++
+		return StandardFuturesV2GatewayBinding{}, nil
+	})
+	if e := ConfigureStandardFuturesV2Gateway(context.Background(), off, c, shouldNotBind); e == nil || bindCalls != 0 {
+		t.Fatal("off registration was not immutable")
+	}
+
+	for _, kind := range []string{"missing close", "wrong release", "typed nil", "provider error", "cancelled", "success"} {
+		t.Run(kind, func(t *testing.T) {
+			s := &TradeServer{}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			closed := 0
+			p := standardV2GatewayProviderFunc(func(_ context.Context, req StandardFuturesV2GatewayRelease) (StandardFuturesV2GatewayBinding, error) {
+				b := StandardFuturesV2GatewayBinding{
+					Release: req, Close: func() { closed++ },
+					Issuer: testOpeningIssuer(func(context.Context, repo.StandardV2GatewayIssueRequest) (repo.StandardV2GatewayIssuedTicket, error) {
+						t.Fatal("unexpected issue")
+						return repo.StandardV2GatewayIssuedTicket{}, nil
+					}),
+					Opening: testOpeningSink(func(context.Context, StandardFuturesV2OpeningInput) (engineclient.OrderResponse, error) {
+						t.Fatal("unexpected opening")
+						return engineclient.OrderResponse{}, nil
+					}),
+					Cancel: testCancelSink(func(context.Context, StandardFuturesV2CancelInput) (StandardFuturesV2CancelResult, error) {
+						t.Fatal("unexpected cancel")
+						return StandardFuturesV2CancelResult{}, nil
+					}),
+				}
+				switch kind {
+				case "missing close":
+					b.Close = nil
+				case "wrong release":
+					b.Release.ReleaseEpoch--
+				case "typed nil":
+					b.Issuer = testOpeningIssuer(nil)
+				case "provider error":
+					return b, repo.ErrStandardV2WriteUnavailable
+				case "cancelled":
+					cancel()
+				}
+				return b, nil
+			})
+			e := ConfigureStandardFuturesV2Gateway(ctx, s, c, p)
+			if (e == nil) != (kind == "success") {
+				t.Fatal("incorrect registration outcome", e)
+			}
+			if !s.holdsStandardV2(testOpeningSymbol, "FUTURES") || s.holdsStandardV2(testOpeningSymbol, "SPOT") {
+				t.Fatal("changed held scope")
+			}
+			if kind != "success" && (s.StandardOpeningV2 != nil || s.StandardCancelV2 != nil) {
+				t.Fatal("mounted partial binding")
+			}
+			if kind != "success" && kind != "missing close" && closed != 1 {
+				t.Fatal("failed preparation cleanup missing")
+			}
+			if kind == "success" && closed != 0 {
+				t.Fatal("closed admitted binding prematurely")
+			}
+			if e = ConfigureStandardFuturesV2Gateway(context.Background(), s, c, shouldNotBind); e == nil || bindCalls != 0 {
+				t.Fatal("allowed second registration")
+			}
+			s.CloseStandardFuturesV2Gateway()
+			s.CloseStandardFuturesV2Gateway()
+			if kind != "missing close" && closed != 1 {
+				t.Fatal("cleanup was not exactly once")
+			}
+			if !s.standardV2Closed.Load() || !s.holdsStandardV2(testOpeningSymbol, "FUTURES") {
+				t.Fatal("shutdown lost V2 hold")
+			}
+			r := httptest.NewRequest(http.MethodPost, "/trade/order", nil)
+			w := httptest.NewRecorder()
+			if !s.routeStandardFuturesV2Opening(w, r, testOpeningAccount, tradeOrderRequest{Symbol: testOpeningSymbol, Market: "FUTURES"}) || w.Code != http.StatusServiceUnavailable {
+				t.Fatal("closed gateway no longer refused held opening", w.Code)
+			}
+			r = httptest.NewRequest(http.MethodPost, "/trade/cancel", nil)
+			w = httptest.NewRecorder()
+			if !s.routeStandardFuturesV2Cancel(w, r, testOpeningAccount, tradeCancelRequest{Symbol: testOpeningSymbol, Market: "FUTURES"}) || w.Code != http.StatusServiceUnavailable {
+				t.Fatal("closed gateway no longer refused held cancellation", w.Code)
 			}
 		})
 	}

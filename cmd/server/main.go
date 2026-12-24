@@ -503,6 +503,7 @@ func main() {
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelShutdown()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	tradeSrv.CloseStandardFuturesV2Gateway()
 }
 
 func parseAdminAddresses(raw string) map[string]bool {

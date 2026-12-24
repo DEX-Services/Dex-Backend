@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dex/dex-backend/internal/engineclient"
@@ -29,8 +30,11 @@ type TradeServer struct {
 	// StandardCancelV2 is independently configured and remains nil in normal startup.
 	StandardCancelV2 *StandardFuturesV2CancelGateway
 	// Held V2 markets never run generic wallet reconciliation, even before a provider is ready.
-	standardV2Held    map[string]bool
-	standardV2AllHeld bool
+	standardV2Held       map[string]bool
+	standardV2AllHeld    bool
+	standardV2Registered bool
+	standardV2Closed     atomic.Bool
+	standardV2Close      func()
 
 	// acctLocks serializes reconcileOrderBalance + order submission per
 	// account. Without this, two orders from the same account placed close

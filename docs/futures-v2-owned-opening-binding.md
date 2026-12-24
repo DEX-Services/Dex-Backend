@@ -171,9 +171,18 @@ These are routing inputs, not production proofs.
   remain outside this scope.
 - **Wired** requires one provider returning the independently approved issuer
   and both exact held-only opening and cancellation sinks. No partial path is
-  registered. The standard executable currently has no such provider and
-  refuses this mode before database startup. In-process tests use an explicit
-  synthetic provider only to verify the exact common route registration.
+  registered. The provider must return the exact requested release identity
+  and a binding-owned cleanup function, not merely non-nil interface values.
+  A mismatch, typed-nil dependency, cancellation or failed preparation
+  refuses both V2 routes, preserves the hold and runs any supplied owned
+  cleanup exactly once. A provider that cannot return cleanup must release
+  its own partial resources before returning. A successfully configured
+  instance (including off) cannot be
+  reconfigured; shutdown closes the binding once without restoring V1 for
+  held markets. The release echo is only a wiring consistency check, never
+  independent authority. The standard executable currently has no such
+  provider and refuses this mode before database startup. In-process tests
+  use an explicit synthetic provider only to verify the common registration.
 
 A production provider still needs the authenticated matcher-only private
 attestation resolver, approved issuer/consent and authoritative emergence of

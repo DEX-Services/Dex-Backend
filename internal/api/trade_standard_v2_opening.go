@@ -132,7 +132,7 @@ func (s *TradeServer) routeStandardFuturesV2Opening(w http.ResponseWriter, r *ht
 	}
 	g := s.StandardOpeningV2
 	held := s.holdsStandardV2(req.Symbol, req.Market)
-	configured := g != nil && req.Market == "FUTURES" && g.symbols[req.Symbol]
+	configured := !s.standardV2Closed.Load() && g != nil && req.Market == "FUTURES" && g.symbols[req.Symbol]
 	optIn := req.V2IntentID != "" || req.V2ConsentDigest != "" || len(r.Header.Values("X-BitDx-V2-Gateway-Proof")) != 0
 	if !held && !configured && !optIn {
 		return false
