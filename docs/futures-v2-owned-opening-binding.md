@@ -434,3 +434,57 @@ fixture checks same-transaction row identities and original bytes, rollback
 of an expired approval/unfunded close, exact cold replay and the existing
 independent synthetic receipt acknowledgement path. This selector is test
 source only until separately run in an approved disposable database.
+
+### Separate version 3 owner-mode atomic plan contract (unmounted)
+
+The shared `owned_mode_v3.go` codec defines the strict canonical V3 owner
+intent, independently approved plan, and original stored receipt/outcome
+schema. It is separate from the existing V2 command and existing ordinary
+LIMIT/GTC admission. No current route accepts these new messages. A codec
+success is not an approval, proof of Book completeness or an atomic wallet
+commit.
+
+The ordinary stock scope is isolated margin only; BI2X retains its separate
+scope. The owner intent explicitly binds the release, owner/client/order,
+policy and custody version/head, requested quantity, side, leverage and
+approved price bounds. The order ID uses the existing deterministic V2
+owner/client identity namespace; a real V3 atomic executor must also enforce
+existing-or-conflict across modes and versions, not infer availability from
+the identity hash. MARKET is IOC with an explicit worst price and maximum
+price cap (no assumed slippage). LIMIT IOC commits only its planned fills and
+a terminal exact remainder disposition. FOK either plans the full requested
+quantity or a no-effect refusal with no reserve/fill/remainder plan.
+Post-only LIMIT/GTC rests the full quantity only against an independently
+observed noncrossing best opposite level; a crossing order refuses without
+effects. An immediate reduce-only plan binds the exact opposite-side lot,
+version and quantity and cannot grow or flip it; it never plans new opening
+margin. Resting reduce-only, Cross and conditional orders still require
+their own approved native policy and lifecycle.
+
+The plan binds the current writer/checkpoint, source and Book heads, separate
+approval, immutable ordered maker order/custody versions and proof/effect
+identities. A bounded 64-fill plan consumes each eligible maker quantity
+before continuing; the actual Book must still independently establish price/
+FIFO priority, source completeness, no hidden skipped maker and capacity.
+The outcome must match the full original plan digest. The explicit
+`OwnerModeStoredReceiptV3` schema binds each original canonical stored effect
+receipt to the actual plan, command, quantity and writer generation, with
+digest and identity checks. Reserve and terminal cancel receipts cannot
+claim revenue, recovered profit or Treasury allocation; actual execute
+amounts remain independently policy-bound. It is **not** either
+repository's V2 receipt schema and old records cannot be reconstructed into it. The outcome carries
+a commit reference and independent evidence digest, but these references
+are not proof of actual native storage. No-effect refusal similarly requires
+independent real source evidence before any operational use.
+
+The existing standard wallet handlers execute individually authorized
+GTC reserve, fill, seal and cancel operations, not an atomic multi-effect
+plan. Do not sequentially emulate IOC/FOK through them or substitute a GTC
+consent. A future independently approved fixed atomic-plan executor must
+consume the exact signed plan/owner and maker consents and actual current
+source/lot/custody versions in one transaction, derive amounts from the
+approved policy, persist original V3 receipt bytes and the terminal outcome,
+and expose only an authenticated scoped read/replay path. Separate
+privilege, admission and delivery approvals are still needed. No such
+executor or new mode has been mounted, no production policy defaults are
+introduced, and the synthetic codec tests exercise shape only.
