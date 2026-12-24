@@ -125,3 +125,87 @@ func TestBackendAllTenProtectedAnchorNeverFallsBack(t *testing.T) {
 	}
 	t.Log("all-ten protected boot denied malformed/wired/missing anchors without legacy fallback")
 }
+
+// Both leaves are protected by the same existing deny-only format. A
+// synthetic checkpoint never authorizes a provider or modifies the legacy
+// release; it can only block a mismatched startup.
+func TestBackendRetirementCheckpointDeniesRollback(t *testing.T) {
+	owner := uint32(os.Getuid())
+	parent, e := filepath.EvalSymlinks(t.TempDir())
+	if e != nil {
+		t.Fatal(e)
+	}
+	root := filepath.Join(parent, "gateway")
+	checkpoint := root + "-retirement"
+	write := func(dir string, c api.StandardFuturesV2GatewayRelease) {
+		t.Helper()
+		raw, e := json.Marshal(c)
+		if e != nil {
+			t.Fatal(e)
+		}
+		pr := sha256.Sum256(raw)
+		if e = os.WriteFile(filepath.Join(dir, standardAllTenGatewayHoldFile), raw, 0600); e != nil {
+			t.Fatal(e)
+		}
+		if e = os.WriteFile(filepath.Join(dir, standardAllTenGatewayHoldPin), []byte(hex.EncodeToString(pr[:])+"\n"), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	deny := func() {
+		t.Helper()
+		if got, e := loadStandardV2GatewayStartup(root, owner, ""); e == nil || got != (api.StandardFuturesV2GatewayRelease{}) {
+			t.Fatal("retirement checkpoint permitted missing or mismatched hold")
+		}
+	}
+	c := api.StandardFuturesV2GatewayRelease{Version: 2, Mode: api.StandardFuturesV2AllTenHoldMode,
+		ReleaseRef: "checkpoint-test", ReleaseEpoch: 12, LegacyGeneration: 8,
+		SymbolsCSV: api.StandardFuturesV2StockNineCSV, OperatorApprovalRef: "checkpoint-global",
+		AllTenFenceSHA256: strings.Repeat("a", 64), BI2XSymbol: "BI2X-BI2XUSD",
+		BI2XProviderKind: api.StandardFuturesV2DedicatedBI2XHeldProvider, BI2XApprovalRef: "checkpoint-bi2x",
+		BI2XHeldEvidenceSHA256: strings.Repeat("b", 64)}
+	if got, e := loadStandardV2GatewayStartup(root, owner, ""); e != nil || got != (api.StandardFuturesV2GatewayRelease{}) {
+		t.Fatal("changed never-installed default", e)
+	}
+	if e := os.Mkdir(checkpoint, 0700); e != nil {
+		t.Fatal(e)
+	}
+	deny() // partial checkpoint
+	write(checkpoint, c)
+	deny() // checkpoint without primary hold
+	if e := os.Mkdir(root, 0700); e != nil {
+		t.Fatal(e)
+	}
+	deny() // partial primary
+	write(root, c)
+	if got, e := loadStandardV2GatewayStartup(root, owner, ""); e != nil || got != c {
+		t.Fatal("identical protected deny-only checkpoint refused", e)
+	}
+	for _, changed := range []api.StandardFuturesV2GatewayRelease{
+		func() api.StandardFuturesV2GatewayRelease { x := c; x.ReleaseEpoch--; return x }(),
+		func() api.StandardFuturesV2GatewayRelease { x := c; x.LegacyGeneration--; return x }(),
+		func() api.StandardFuturesV2GatewayRelease { x := c; x.ReleaseEpoch++; return x }(),
+		func() api.StandardFuturesV2GatewayRelease {
+			x := c
+			x.AllTenFenceSHA256 = strings.Repeat("c", 64)
+			return x
+		}(),
+		func() api.StandardFuturesV2GatewayRelease {
+			x := c
+			x.BI2XHeldEvidenceSHA256 = strings.Repeat("d", 64)
+			return x
+		}(),
+	} {
+		write(root, changed)
+		deny()
+	}
+	write(root, c)
+	if e := os.WriteFile(filepath.Join(checkpoint, standardAllTenGatewayHoldPin), []byte(strings.Repeat("0", 64)+"\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	deny() // cannot ignore invalid checkpoint just because primary is valid
+	write(checkpoint, c)
+	if e := os.Rename(root, root+".old"); e != nil {
+		t.Fatal(e)
+	}
+	deny() // primary removed, checkpoint retained
+}

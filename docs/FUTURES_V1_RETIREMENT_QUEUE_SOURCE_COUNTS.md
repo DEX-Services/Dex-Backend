@@ -43,3 +43,18 @@ Kafka acknowledged/pending and nonlocal/in-memory worker jobs are explicit
 null. Even a zero in every native queue would not prove all V1 processing
 drained, that Kafka is caught up, that custody migrated, or that V1 can
 retire. Those require separately approved signer and source proofs.
+
+## Offline correlation with wallet counts
+
+`CorrelateV1RetirementCountObservations` rechecks the two independently
+provided, directly pinned, unexpired signed expected-head fences and the
+actual unsigned projections. It requires distinct pinned public keys, the
+same release/epoch/generation/fence instant and engine checkpoint, and the
+queue's approved wallet head equal to the recomputed wallet count head.
+It rejects mismatched commitment, out-of-window observation, different
+contract roster, invented wallet attribution, or invented Kafka/nonlocal
+counts. A correlation may contain nonzero observations; **it is not a drain
+check**. The result is unsigned and `CanRetire=false`. Actual independent
+custody is not established merely by distinct keys, and caller-provided
+signed fences or correlation do not prove a current external writer stop.
+This helper does not collect additional data or write to any source.

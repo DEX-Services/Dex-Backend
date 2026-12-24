@@ -206,7 +206,11 @@ func ExportV1RetirementQueues(ctx context.Context, dsn string, pins []byte, pin 
 		Version: 1, Source: "queues", Release: f.Release, Fence: f.Fence, ApprovedEngineHead: f.ApprovedEngineHead, ApprovedWalletHead: f.ApprovedWalletHead,
 		ExpectedAndVerifiedQueueCountHead: f.ExpectedQueueCountHead, ReleaseEpoch: f.ReleaseEpoch, ObservedUnix: now.Unix(), NativeLocalQueues: b,
 		Unsigned: true, PostgresSourceOnly: true, CanRetire: false,
-		UnverifiedSources: []string{"actual Kafka producer and receiver acknowledgement", "in-memory or noncolocated worker queues", "external backend request effects",
-			"wallet posting or settlement proof", "independent writer stop and retirement authorization"},
+		UnverifiedSources: v1QueueRetirementUnverifiedSources(),
 	}, nil
+}
+
+func v1QueueRetirementUnverifiedSources() []string {
+	return []string{"actual Kafka producer and receiver acknowledgement", "in-memory or noncolocated worker queues", "external backend request effects",
+		"wallet posting or settlement proof", "independent writer stop and retirement authorization"}
 }

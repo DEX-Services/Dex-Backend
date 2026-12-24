@@ -235,6 +235,10 @@ func ExportV1WalletRetirementCounts(ctx context.Context, dsn string, pins []byte
 		ObservedUnix: now.Unix(), ExternallyApprovedEngineCheckpointHead: f.EngineCheckpointHead, ExpectedAndVerifiedWalletCountHead: f.ExpectedSourceHead,
 		Rows: rows, UnattributedWalletSource: second, Unsigned: true, WalletSourceOnly: true,
 		NativeWalletWriterGenerationKnown: false, CanRetire: false,
-		UnverifiedSources: []string{"wallet-native V1 writer generation and stop", "per-contract V1 order and position holds", "per-contract V1 vs V2 cash attribution", "pending wallet postings and nonjournaled effects", "Kafka and broker receiver", "runtime retirement approval"},
+		UnverifiedSources: v1WalletRetirementUnverifiedSources(),
 	}, nil
+}
+
+func v1WalletRetirementUnverifiedSources() []string {
+	return []string{"wallet-native V1 writer generation and stop", "per-contract V1 order and position holds", "per-contract V1 vs V2 cash attribution", "pending wallet postings and nonjournaled effects", "Kafka and broker receiver", "runtime retirement approval"}
 }
