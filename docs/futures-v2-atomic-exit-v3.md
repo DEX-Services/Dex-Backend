@@ -1,4 +1,4 @@
-# Dedicated atomic V3 native cancel and whole-lot close
+# Dedicated atomic V3 native cancel, paired partial and final lot close
 
 Optional **fresh-only**, separately reviewed successor to the guarded
 dedicated V3 opening source. There is no startup installation, SQL
@@ -22,13 +22,11 @@ order. Same original action replay returns exact stored receipt under the
 currently valid lease without another economic effect.
 
 Whole paired close uses existing independently authorized isolated
-stock-nine ordinary zero-execution-fee full-lot semantics: opposing
+stock-nine ordinary zero-execution-fee paired equal-current-lot semantics: opposing
 equal quantities on the same contract, two distinct actual owners, exact
 lot/entry/hold/custody/versions, two consent instructions, actual signed
-independent matching evidence and crossing limit/price/side. No partial,
-reduce-only IOC, mixed exposure, unmatched, nonzero execution fee, Cross,
-liquidation, ADL or new financial policy. Entry notional is the stored
-native amount. Exit notional is floor(qty RAW8 * price RAW8 / 10^10).
+independent matching evidence and crossing limit/price/side. No reduce-only IOC, mixed exposure, unmatched, nonzero execution fee, Cross,
+liquidation, ADL or new financial policy. Approved nonfinal paired partial requires a strictly positive quantity less than both equal current remaining lots. Each basis, risk and fee reserve is independently floored from current remaining atoms times slice quantity/current remaining quantity (the existing tagged `f2CheckReduction` allocation rule, not the BI2X exact-divisibility preview): original lot remains immutable and a same-Tx immutable versioned slice row carries each remaining bucket. Full final close consumes exact stored residual; never recalculate basis from original entry price. Reject zero released/remaining basis or risk and any nonconservation. Entry notional for PnL is the actual allocated stored native amount. Exit notional is floor(qty RAW8 * price RAW8 / 10^10).
 Long PnL = exit minus entry; short PnL = entry minus exit. Loss cannot
 exceed each exact lot risk reserve; fee reserve is released but cannot fund
 a larger loss. Actual account total after PnL must cover its remaining
@@ -44,9 +42,7 @@ then surplus. Exact atom conservation and sufficient funding required,
 otherwise the whole transaction fails. No funding row is seeded/copied or
 refilled by this source. Actual independently proven funds and custody
 remain external requirements; owner-provisioned row alone is not proof.
-Consumed lot references are immutable and original lot/receipt rows remain
-for audit; only live positions and holds omit consumed lots. Existing
-opening logic excludes only those exactly consumed immutable lot refs.
+Consumed lot and partial slice references are immutable and original lot/receipt rows remain for audit; live positions and holds use the latest exact actual residual, and omit only consumed lots. Existing opening mode checks exclude only those exactly consumed immutable lot refs. The complete source retains all original opening and close receipts.
 
 ## Proof, receipt and recovery boundary
 
@@ -54,7 +50,7 @@ The new canonical `AtomicV3ExitPlan` struct and independent exact original
 signature roster are defined in the Go adapter. Each role signs the
 original bytes under `BITDX_FUTURES_V3_EXIT_V1/<role>\\n`, preserving
 distinct pinned independent identities. Cancellation roles OWNER/POLICY;
-full close LONG/SHORT/POLICY/CLEARING/MATCH. MATCH binds actual independently
+paired partial/full close LONG/SHORT/POLICY/CLEARING/MATCH. `PARTIAL_PAIRED_CLOSE` additionally signs explicit `closeQtyRaw` and returns exact nested before/released/after `slice`; existing whole/cancel canonical plan and receipt shapes unchanged (no optional keys). MATCH binds actual independently
 approved matching evidence ref/digest, not approval fabricated by an
 adapter or an observed price alone. Checkpoint uses prior isolated
 `BITDX_FUTURES_V3_CHECKPOINT_V1\\n` domain, exact signed fields and
@@ -92,8 +88,8 @@ clearing/effect, expiry, one-atom funding or unsupported plan fails closed.
 ## Validation scope
 
 The new targeted tests exercise synthetic signed proof/receipt and atom
-arithmetic only. The SQL migration has not been executed or syntax/
+arithmetic only, including the three-slice fractional final residue and one-atom refusal. The SQL migration has not been executed or syntax/
 runtime verified by PostgreSQL; actual database, native cancellation/
-whole-close, reconciliation/recovery, independent authority, custody,
+partial/whole-close, reconciliation/recovery, independent authority, custody,
 Kafka, broker replay and live deployment remain **NOT RUN**. No actual
 funds, credentials, accounts or orders involved.

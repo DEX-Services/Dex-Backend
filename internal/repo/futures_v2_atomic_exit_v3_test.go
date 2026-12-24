@@ -119,6 +119,21 @@ func TestAtomicV3ExitIndependentSyntheticProofAndReceipt(t *testing.T) {
 	if _, e := decodeAtomicV3ExitReceipt(rraw, raw, plan); e == nil {
 		t.Fatal("one atom result mutation")
 	}
+	partial := atomicV3ExitFixture()
+	partial.Kind = "PARTIAL_PAIRED_CLOSE"
+	partial.CloseQtyRaw = 50000000
+	prRaw, e := EncodeAtomicV3ExitPlan(partial)
+	if e != nil {
+		t.Fatal(e)
+	}
+	prProof := AtomicV3ExitProof{FirstSignature: sign("LONG", lk, prRaw), SecondSignature: sign("SHORT", sk, prRaw), PolicySignature: sign("POLICY", pk, prRaw), ClearingSignature: sign("CLEARING", ck, prRaw), MatchSignature: sign("MATCH", mk, prRaw), CheckpointManifest: cm, CheckpointSignature: proof.CheckpointSignature}
+	if _, e := verifyAtomicV3ExitProof(pins, partial, prProof); e != nil {
+		t.Fatal("synthetic independently signed partial", e)
+	}
+	partial.CloseQtyRaw++
+	if _, e := verifyAtomicV3ExitProof(pins, partial, prProof); e == nil {
+		t.Fatal("signed partial quantity mutation")
+	}
 	cancel := atomicV3ExitFixture()
 	cancel.Kind = "CANCEL"
 	cancel.Second = nil
@@ -150,5 +165,85 @@ func TestAtomicV3ExitIndependentSyntheticProofAndReceipt(t *testing.T) {
 	rraw, _ = json.Marshal(r)
 	if _, e := decodeAtomicV3ExitReceipt(rraw, raw, cancel); e == nil {
 		t.Fatal("cancel receipt amount mutation")
+	}
+}
+
+func TestAtomicV3ExitThreeSliceExactResidual(t *testing.T) {
+	p := atomicV3ExitFixture()
+	p.Kind = "PARTIAL_PAIRED_CLOSE"
+	p.CloseQtyRaw = 100000000
+	for _, l := range []*AtomicV3ExitLeg{&p.First, p.Second} {
+		l.QtyRaw = 300000000
+		l.EntryNotionalRaw = 300000001
+		l.RiskRaw = 30000001
+		l.FeeRaw = 6000001
+	}
+	p.PriceRaw = 10000000000
+	p.First.LimitRaw = p.PriceRaw
+	p.Second.LimitRaw = p.PriceRaw
+	var basis, risk, fee int64
+	for step := 0; step < 2; step++ {
+		raw, e := EncodeAtomicV3ExitPlan(p)
+		if e != nil {
+			t.Fatal(e)
+		}
+		a, b, slice, ok := atomicV3ExitAllocatedLegs(p)
+		if !ok || slice == nil || a.EntryNotionalRaw != 100000000 || a.RiskRaw != 10000000 || a.FeeRaw != 2000000 || b.EntryNotionalRaw != a.EntryNotionalRaw {
+			t.Fatal("nonfinal floor", a, b, ok)
+		}
+		l, s, pr, su, ok := atomicV3WholeCloseMath(p)
+		if !ok || l != 0 || s != 0 || pr != 50000000 || su != 0 {
+			t.Fatal("partial atom conservation")
+		}
+		h := sha256.Sum256(raw)
+		r := AtomicV3ExitReceipt{Version: 3, Kind: p.Kind, ActionRef: p.ActionRef, EffectID: p.EffectID, PlanSHA256: hex.EncodeToString(h[:]), Status: "COMMITTED", WriterGeneration: p.WriterGeneration, DecisionUnix: p.ObservedUnix, QtyRaw: p.CloseQtyRaw, LongLotID: p.First.LotID, ShortLotID: p.Second.LotID, TradeID: p.TradeID, LongPnLRaw: l, ShortPnLRaw: s, LongHeldReleased: a.RiskRaw + a.FeeRaw, ShortHeldReleased: b.RiskRaw + b.FeeRaw, PoolPrincipalAfter: pr, PoolSurplusAfter: su, PoolVersionAfter: p.Clearing.Version + 1, Slice: slice}
+		rr, _ := json.Marshal(r)
+		if _, e := decodeAtomicV3ExitReceipt(rr, raw, p); e != nil {
+			t.Fatal("exact partial receipt", e)
+		}
+		r.Slice.Long.BasisAfter++
+		rr, _ = json.Marshal(r)
+		if _, e := decodeAtomicV3ExitReceipt(rr, raw, p); e == nil {
+			t.Fatal("one atom partial residual mismatch")
+		}
+		r.Slice.Long.BasisAfter--
+		basis += a.EntryNotionalRaw
+		risk += a.RiskRaw
+		fee += a.FeeRaw
+		// Synthetic arithmetic-only successive remaining values, no actual database.
+		for _, l := range []*AtomicV3ExitLeg{&p.First, p.Second} {
+			l.QtyRaw -= a.QtyRaw
+			l.EntryNotionalRaw -= a.EntryNotionalRaw
+			l.RiskRaw -= a.RiskRaw
+			l.FeeRaw -= a.FeeRaw
+			l.Version++
+		}
+		p.Clearing.Version++
+	}
+	p.Kind = "WHOLE_PAIRED_CLOSE"
+	p.CloseQtyRaw = 0
+	raw, e := EncodeAtomicV3ExitPlan(p)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if strings.Contains(string(raw), "closeQtyRaw") {
+		t.Fatal("existing canonical whole shape changed")
+	}
+	a, b, slice, ok := atomicV3ExitAllocatedLegs(p)
+	if !ok || slice != nil || a.EntryNotionalRaw != 100000001 || a.RiskRaw != 10000001 || a.FeeRaw != 2000001 || b.EntryNotionalRaw != a.EntryNotionalRaw {
+		t.Fatal("exact final residual", a, b)
+	}
+	l, s, pr, su, ok := atomicV3WholeCloseMath(p)
+	if !ok || l != -1 || s != 1 || pr != 50000000 || su != 0 || basis+a.EntryNotionalRaw != 300000001 || risk+a.RiskRaw != 30000001 || fee+a.FeeRaw != 6000001 {
+		t.Fatal("final atom conservation")
+	}
+	p.Kind = "PARTIAL_PAIRED_CLOSE"
+	p.CloseQtyRaw = 100000000
+	if _, e := EncodeAtomicV3ExitPlan(p); e == nil {
+		t.Fatal("final must consume exact whole residual")
+	}
+	p.CloseQtyRaw = 1
+	if _, e := EncodeAtomicV3ExitPlan(p); e == nil {
+		t.Fatal("invalid zero released risk")
 	}
 }

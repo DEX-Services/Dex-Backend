@@ -60,7 +60,7 @@ $digest$;
 -- proofs are retained by the separately admitted owner. Scope/roles aren't
 -- selected by mutable request headers. No proof rows created by executor.
 CREATE TABLE bitdx_v2_authority.atomic_v3_exit_intake(
- action_ref text PRIMARY KEY,effect_id text NOT NULL UNIQUE,kind text NOT NULL CHECK(kind IN('CANCEL','WHOLE_PAIRED_CLOSE')),
+ action_ref text PRIMARY KEY,effect_id text NOT NULL UNIQUE,kind text NOT NULL CHECK(kind IN('CANCEL','WHOLE_PAIRED_CLOSE','PARTIAL_PAIRED_CLOSE')),
  release_ref text NOT NULL,release_epoch bigint NOT NULL,symbol text NOT NULL,writer_id text NOT NULL,generation bigint NOT NULL CHECK(generation>0),
  approval_ref text NOT NULL,approval_digest bytea NOT NULL CHECK(octet_length(approval_digest)=32),approved_until timestamptz NOT NULL,
  plan_bytes bytea NOT NULL CHECK(octet_length(plan_bytes) BETWEEN 1 AND 16384),
@@ -72,7 +72,7 @@ CREATE TABLE bitdx_v2_authority.atomic_v3_exit_receipts(
  action_ref text PRIMARY KEY REFERENCES bitdx_v2_authority.atomic_v3_exit_intake,effect_id text NOT NULL UNIQUE,
  plan_digest bytea NOT NULL,receipt_bytes bytea NOT NULL CHECK(octet_length(receipt_bytes) BETWEEN 1 AND 8192),
  receipt_digest bytea NOT NULL CHECK(receipt_digest=sha256(receipt_bytes)),tx_id xid8 NOT NULL,
- kind text NOT NULL CHECK(kind IN('CANCEL','WHOLE_PAIRED_CLOSE')),qty_raw bigint NOT NULL CHECK(qty_raw>0),
+ kind text NOT NULL CHECK(kind IN('CANCEL','WHOLE_PAIRED_CLOSE','PARTIAL_PAIRED_CLOSE')),qty_raw bigint NOT NULL CHECK(qty_raw>0),
  cancel_order_id text,cancel_version_before bigint,cancel_version_after bigint,cancel_held_released bigint,
  long_lot_id text,short_lot_id text,long_close_order_ref text UNIQUE,short_close_order_ref text UNIQUE,trade_id text UNIQUE,
  long_pnl_raw bigint,short_pnl_raw bigint,long_held_released bigint,short_held_released bigint,
@@ -80,7 +80,7 @@ CREATE TABLE bitdx_v2_authority.atomic_v3_exit_receipts(
  CHECK((kind='CANCEL' AND cancel_order_id IS NOT NULL AND cancel_version_before IS NOT NULL AND cancel_version_before>0 AND cancel_version_after IS NOT NULL AND cancel_version_after=cancel_version_before+1 AND cancel_held_released IS NOT NULL AND cancel_held_released>0
  AND long_lot_id IS NULL AND short_lot_id IS NULL AND long_close_order_ref IS NULL AND short_close_order_ref IS NULL AND trade_id IS NULL
  AND long_pnl_raw IS NULL AND short_pnl_raw IS NULL AND long_held_released IS NULL AND short_held_released IS NULL AND pool_principal_before IS NULL AND pool_principal_after IS NULL AND pool_surplus_before IS NULL AND pool_surplus_after IS NULL AND pool_version_after IS NULL)
- OR (kind='WHOLE_PAIRED_CLOSE' AND cancel_order_id IS NULL AND cancel_version_before IS NULL AND cancel_version_after IS NULL AND cancel_held_released IS NULL
+ OR (kind IN('WHOLE_PAIRED_CLOSE','PARTIAL_PAIRED_CLOSE') AND cancel_order_id IS NULL AND cancel_version_before IS NULL AND cancel_version_after IS NULL AND cancel_held_released IS NULL
  AND long_lot_id IS NOT NULL AND short_lot_id IS NOT NULL AND long_lot_id<>short_lot_id AND long_close_order_ref IS NOT NULL AND short_close_order_ref IS NOT NULL
  AND long_close_order_ref<>short_close_order_ref AND trade_id IS NOT NULL AND long_pnl_raw IS NOT NULL AND short_pnl_raw IS NOT NULL
  AND long_held_released IS NOT NULL AND short_held_released IS NOT NULL AND long_held_released>0 AND short_held_released>0 AND pool_principal_before IS NOT NULL AND pool_principal_after IS NOT NULL AND pool_surplus_before IS NOT NULL AND pool_surplus_after IS NOT NULL AND pool_version_after IS NOT NULL AND pool_principal_before>=0 AND pool_principal_after>=0 AND pool_surplus_before>=0 AND pool_surplus_after>=0 AND pool_version_after>1
@@ -90,6 +90,33 @@ CREATE TABLE bitdx_v2_authority.atomic_v3_consumed_lots(
  lot_id text PRIMARY KEY REFERENCES bitdx_v2_authority.atomic_v3_lots,action_ref text NOT NULL REFERENCES bitdx_v2_authority.atomic_v3_exit_receipts DEFERRABLE INITIALLY DEFERRED,
  lot_version bigint NOT NULL CHECK(lot_version>0),tx_id xid8 NOT NULL
 );
+-- Original opening lot is immutable. A nonfinal slice records exact
+-- current-before/current-after atoms; final consumes the exact residual
+-- through the established whole-close path.
+CREATE TABLE bitdx_v2_authority.atomic_v3_lot_slices(
+ lot_id text NOT NULL REFERENCES bitdx_v2_authority.atomic_v3_lots,
+ action_ref text NOT NULL REFERENCES bitdx_v2_authority.atomic_v3_exit_receipts DEFERRABLE INITIALLY DEFERRED,
+ version_before bigint NOT NULL CHECK(version_before>0),version_after bigint NOT NULL CHECK(version_after=version_before+1),
+ qty_before bigint NOT NULL,qty_after bigint NOT NULL CHECK(qty_after>0 AND qty_after<qty_before),
+ basis_before bigint NOT NULL,basis_after bigint NOT NULL CHECK(basis_after>0 AND basis_after<basis_before),
+ risk_before bigint NOT NULL,risk_after bigint NOT NULL CHECK(risk_after>0 AND risk_after<risk_before),
+ fee_before bigint NOT NULL,fee_after bigint NOT NULL CHECK(fee_after>=0 AND fee_after<=fee_before),
+ tx_id xid8 NOT NULL,
+ PRIMARY KEY(lot_id,version_after),UNIQUE(lot_id,action_ref),
+ CHECK(basis_before-basis_after=div(basis_before::numeric*(qty_before-qty_after),qty_before)),
+ CHECK(risk_before-risk_after=div(risk_before::numeric*(qty_before-qty_after),qty_before)),
+ CHECK(fee_before-fee_after=div(fee_before::numeric*(qty_before-qty_after),qty_before))
+);
+CREATE TRIGGER atomic_v3_lot_slices_immutable BEFORE UPDATE OR DELETE ON bitdx_v2_authority.atomic_v3_lot_slices FOR EACH ROW EXECUTE FUNCTION bitdx_v2_authority.immutable_ordinary_hold_evidence_v1();
+CREATE VIEW bitdx_v2_authority.atomic_v3_live_lots AS
+ SELECT l.lot_id,l.origin_order_id,l.effect_id,l.release_ref,l.release_epoch,l.symbol,l.owner_id,l.side,
+ coalesce(z.qty_after,l.qty_raw) qty_raw,l.entry_price_raw,coalesce(z.basis_after::numeric,l.entry_notional_raw) entry_notional_raw,
+ coalesce(z.risk_after,l.risk_raw) risk_raw,coalesce(z.fee_after,l.fee_raw) fee_raw,coalesce(z.version_after,l.version) version
+ FROM bitdx_v2_authority.atomic_v3_lots l
+ LEFT JOIN LATERAL (SELECT x.* FROM bitdx_v2_authority.atomic_v3_lot_slices x WHERE x.lot_id=l.lot_id ORDER BY version_after DESC LIMIT 1) z ON true
+ WHERE NOT EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_consumed_lots x WHERE x.lot_id=l.lot_id);
+REVOKE ALL ON TABLE bitdx_v2_authority.atomic_v3_lot_slices,bitdx_v2_authority.atomic_v3_live_lots FROM PUBLIC;
+
 CREATE TABLE bitdx_v2_authority.atomic_v3_exit_outbox(
  action_ref text PRIMARY KEY REFERENCES bitdx_v2_authority.atomic_v3_exit_receipts,release_ref text NOT NULL,release_epoch bigint NOT NULL,symbol text NOT NULL,
  dispatch_no bigint NOT NULL CHECK(dispatch_no>0),destination text NOT NULL,grant_epoch bigint NOT NULL,
@@ -113,7 +140,7 @@ RETURNS bytea LANGUAGE plpgsql STABLE SET search_path=pg_catalog,bitdx_v2_author
 DECLARE raw bytea; custody jsonb; positions jsonb; effects jsonb; outcomes jsonb; outbox jsonb;
 BEGIN
  IF ((SELECT count(*) FROM bitdx_v2_authority.atomic_v3_custody c WHERE (c.release_ref,c.release_epoch)=(s.release_ref,s.release_epoch))+(SELECT count(*) FROM bitdx_v2_authority.atomic_v3_clearing c WHERE (c.release_ref,c.release_epoch)=(s.release_ref,s.release_epoch)))>4096
- OR (SELECT count(*) FROM bitdx_v2_authority.atomic_v3_lots l WHERE (l.release_ref,l.release_epoch,l.symbol)=(s.release_ref,s.release_epoch,s.symbol) AND NOT EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_consumed_lots x WHERE x.lot_id=l.lot_id))>1024
+ OR (SELECT count(*) FROM bitdx_v2_authority.atomic_v3_live_lots l WHERE (l.release_ref,l.release_epoch,l.symbol)=(s.release_ref,s.release_epoch,s.symbol))>1024
  OR (SELECT count(*) FROM bitdx_v2_authority.atomic_v3_exit_receipts e JOIN bitdx_v2_authority.atomic_v3_exit_intake q USING(action_ref) WHERE (q.release_ref,q.release_epoch,q.symbol)=(s.release_ref,s.release_epoch,s.symbol))+(SELECT count(*) FROM bitdx_v2_authority.atomic_v3_receipts r JOIN bitdx_v2_authority.ordinary_mode_plan_intake_v3 p USING(plan_ref)
  WHERE (p.release_ref,p.release_epoch,p.symbol)=(s.release_ref,s.release_epoch,s.symbol))>2048
  OR (SELECT count(*) FROM bitdx_v2_authority.atomic_v3_exit_receipts e JOIN bitdx_v2_authority.atomic_v3_exit_intake q USING(action_ref) WHERE (q.release_ref,q.release_epoch,q.symbol)=(s.release_ref,s.release_epoch,s.symbol))+(SELECT count(*) FROM bitdx_v2_authority.atomic_v3_outcomes o JOIN bitdx_v2_authority.ordinary_mode_plan_intake_v3 p USING(plan_ref)
@@ -125,7 +152,7 @@ BEGIN
  UNION ALL SELECT y.owner_id,y.custody_ref,y.version,bitdx_v2_authority.atomic_v3_clearing_digest(y) FROM bitdx_v2_authority.atomic_v3_clearing y WHERE (y.release_ref,y.release_epoch)=(s.release_ref,s.release_epoch)) c;
  SELECT coalesce(jsonb_agg(jsonb_build_object('id',l.lot_id,'account',l.owner_id,'side',l.side,'qtyRaw',l.qty_raw,'entryPriceRaw',l.entry_price_raw,
  'entryNotionalRaw',l.entry_notional_raw,'riskRaw',l.risk_raw,'feeRaw',l.fee_raw,'version',l.version,'originOrderId',l.origin_order_id) ORDER BY l.lot_id),'[]'::jsonb) INTO positions
- FROM bitdx_v2_authority.atomic_v3_lots l WHERE (l.release_ref,l.release_epoch,l.symbol)=(s.release_ref,s.release_epoch,s.symbol) AND NOT EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_consumed_lots x WHERE x.lot_id=l.lot_id);
+ FROM bitdx_v2_authority.atomic_v3_live_lots l WHERE (l.release_ref,l.release_epoch,l.symbol)=(s.release_ref,s.release_epoch,s.symbol);
  SELECT coalesce(jsonb_agg(jsonb_build_object('effectId',r.effect_id,'planSha256',encode(r.plan_digest,'hex'),'receiptSha256',encode(r.receipt_digest,'hex')) ORDER BY r.effect_id),'[]'::jsonb) INTO effects
  FROM (SELECT r.effect_id,r.plan_digest,r.receipt_digest FROM bitdx_v2_authority.atomic_v3_receipts r JOIN bitdx_v2_authority.ordinary_mode_plan_intake_v3 p USING(plan_ref)
  WHERE (p.release_ref,p.release_epoch,p.symbol)=(s.release_ref,s.release_epoch,s.symbol)
@@ -150,8 +177,8 @@ RETURNS void LANGUAGE plpgsql SET search_path=pg_catalog,bitdx_v2_authority,pg_t
 DECLARE known numeric;
 BEGIN
  SELECT coalesce(sum(o.risk_raw::numeric+o.fee_raw),0)+
- (SELECT coalesce(sum(l.risk_raw::numeric+l.fee_raw),0) FROM bitdx_v2_authority.atomic_v3_lots l
- WHERE (l.release_ref,l.release_epoch,l.owner_id)=(c.release_ref,c.release_epoch,c.owner_id) AND NOT EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_consumed_lots x WHERE x.lot_id=l.lot_id))
+ (SELECT coalesce(sum(l.risk_raw::numeric+l.fee_raw),0) FROM bitdx_v2_authority.atomic_v3_live_lots l
+ WHERE (l.release_ref,l.release_epoch,l.owner_id)=(c.release_ref,c.release_epoch,c.owner_id))
  INTO known FROM bitdx_v2_authority.atomic_v3_orders o
  WHERE (o.release_ref,o.release_epoch,o.owner_id,o.state)=(c.release_ref,c.release_epoch,c.owner_id,'OPEN');
  IF known<>c.held_raw OR c.total_raw<c.held_raw OR c.held_raw<0 THEN RAISE EXCEPTION 'dedicated held custody not reconciled' USING ERRCODE='P8701'; END IF;
@@ -534,6 +561,8 @@ BEGIN
   SELECT * INTO l FROM bitdx_v2_authority.atomic_v3_lots x WHERE (x.lot_id,x.origin_order_id,x.release_ref,x.release_epoch,x.symbol,x.owner_id,x.side)
   =(raw->>'lotId',o.order_id,rel,ep,book,o.owner_id,expected_side)
   AND NOT EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_consumed_lots z WHERE z.lot_id=x.lot_id) FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'exact unconsumed opening lot required' USING ERRCODE='P8701'; END IF;
+  SELECT * INTO l FROM bitdx_v2_authority.atomic_v3_live_lots x WHERE x.lot_id=raw->>'lotId';
   IF NOT FOUND OR (l.version::text,l.qty_raw::text,l.risk_raw::text,l.fee_raw::text,l.entry_notional_raw::text,l.side)
   IS DISTINCT FROM (raw->>'version',raw->>'qtyRaw',raw->>'riskRaw',raw->>'feeRaw',raw->>'entryNotionalRaw',raw->>'side')
   THEN RAISE EXCEPTION 'exact unconsumed full lot required' USING ERRCODE='P8701'; END IF;
@@ -555,7 +584,7 @@ DECLARE principal numeric; surplus numeric; movement_count bigint;
 BEGIN
  SELECT c.funded_raw+coalesce(sum(e.pool_principal_after::numeric-e.pool_principal_before),0),coalesce(sum(e.pool_surplus_after::numeric-e.pool_surplus_before),0),count(*)
  INTO principal,surplus,movement_count FROM bitdx_v2_authority.atomic_v3_exit_receipts e JOIN bitdx_v2_authority.atomic_v3_exit_intake q USING(action_ref)
- WHERE (q.release_ref,q.release_epoch,q.symbol,q.kind)=(c.release_ref,c.release_epoch,c.symbol,'WHOLE_PAIRED_CLOSE');
+ WHERE (q.release_ref,q.release_epoch,q.symbol)=(c.release_ref,c.release_epoch,c.symbol) AND q.kind IN('WHOLE_PAIRED_CLOSE','PARTIAL_PAIRED_CLOSE');
  IF (principal,surplus,movement_count+1) IS DISTINCT FROM (c.principal_raw::numeric,c.surplus_raw::numeric,c.version)
  THEN RAISE EXCEPTION 'dedicated clearing source not reconciled to original movements' USING ERRCODE='P8701'; END IF;
 END $clearing$;
@@ -582,17 +611,43 @@ BEGIN
 END $posting$;
 -- Protected fixed role and original canonical action plan. No generic
 -- SQL or source callback, and no caller can create approval/custody rows.
+-- Existing tagged f2CheckReduction rule: allocate floor of each current
+-- remaining atom bucket times q/current quantity separately. No original
+-- price recomputation or repeated initial-basis rounding. Final exact
+-- residue is handled by the whole-close path.
+CREATE FUNCTION bitdx_v2_authority.atomic_v3_partial_allocation_v1(leg bitdx_v2_authority.atomic_v3_exit_leg,q bigint)
+RETURNS bitdx_v2_authority.atomic_v3_exit_leg LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog,bitdx_v2_authority,pg_temp AS $allocate$
+DECLARE r bitdx_v2_authority.atomic_v3_exit_leg:=leg;
+BEGIN
+ IF q<=0 OR q>=leg.qty_raw OR leg.version=9223372036854775807 THEN RAISE EXCEPTION 'nonfinal exact partial quantity required' USING ERRCODE='P8703'; END IF;
+ r.qty_raw:=q;
+ r.entry_notional_raw:=div(leg.entry_notional_raw::numeric*q,leg.qty_raw)::bigint;
+ r.risk_raw:=div(leg.risk_raw::numeric*q,leg.qty_raw)::bigint;
+ r.fee_raw:=div(leg.fee_raw::numeric*q,leg.qty_raw)::bigint;
+ IF r.entry_notional_raw<=0 OR r.entry_notional_raw>=leg.entry_notional_raw OR r.risk_raw<=0 OR r.risk_raw>=leg.risk_raw
+ OR r.fee_raw<0 OR r.fee_raw>leg.fee_raw THEN RAISE EXCEPTION 'partial basis or risk residual outside exact atom boundary' USING ERRCODE='P8702'; END IF;
+ RETURN r;
+END $allocate$;
+CREATE FUNCTION bitdx_v2_authority.atomic_v3_partial_slice_json(before_leg bitdx_v2_authority.atomic_v3_exit_leg,released bitdx_v2_authority.atomic_v3_exit_leg)
+RETURNS jsonb LANGUAGE sql IMMUTABLE SET search_path=pg_catalog,bitdx_v2_authority,pg_temp AS $slice$
+ SELECT jsonb_build_object('lotVersionBefore',before_leg.version,'lotVersionAfter',before_leg.version+1,
+ 'quantityBefore',before_leg.qty_raw,'quantityClosed',released.qty_raw,'quantityAfter',before_leg.qty_raw-released.qty_raw,
+ 'basisBefore',before_leg.entry_notional_raw,'basisReleased',released.entry_notional_raw,'basisAfter',before_leg.entry_notional_raw-released.entry_notional_raw,
+ 'riskBefore',before_leg.risk_raw,'riskReleased',released.risk_raw,'riskAfter',before_leg.risk_raw-released.risk_raw,
+ 'feeBefore',before_leg.fee_raw,'feeReleased',released.fee_raw,'feeAfter',before_leg.fee_raw-released.fee_raw)
+$slice$;
+
 CREATE FUNCTION bitdx_v2_authority.execute_atomic_v3_exit_v1(rel text,ep bigint,book text,writer text,gen bigint,lease_hash bytea,raw_plan bytea,
  raw_proofs bytea,checkpoint_signer text,checkpoint_key bytea,checkpoint_manifest_hash bytea,checkpoint_signature_hash bytea)
 RETURNS bytea LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,bitdx_v2_authority,pg_temp AS $exit$
 DECLARE p bitdx_v2_authority.atomic_v3_exit_intake%ROWTYPE; s bitdx_v2_authority.atomic_v3_scope%ROWTYPE; ss bitdx_v2_authority.atomic_v3_scope%ROWTYPE;
  chk bitdx_v2_authority.atomic_v3_checkpoint%ROWTYPE; g bitdx_v2_authority.atomic_v3_publication_grants%ROWTYPE;
- pool bitdx_v2_authority.atomic_v3_clearing%ROWTYPE; a bitdx_v2_authority.atomic_v3_exit_leg; b bitdx_v2_authority.atomic_v3_exit_leg;
- d jsonb; proofs jsonb; cm jsonb; proof_count bigint; distinct_refs bigint; distinct_keys bigint;
+ pool bitdx_v2_authority.atomic_v3_clearing%ROWTYPE; a bitdx_v2_authority.atomic_v3_exit_leg; b bitdx_v2_authority.atomic_v3_exit_leg; ar bitdx_v2_authority.atomic_v3_exit_leg; br bitdx_v2_authority.atomic_v3_exit_leg;
+ d jsonb; result jsonb; proofs jsonb; cm jsonb; proof_count bigint; distinct_refs bigint; distinct_keys bigint;
  plan_hash bytea; pre_book bytea; pre_source bytea; post_book bytea; post_source bytea; result_bytes bytea; result_hash bytea; event_raw bytea;
  before_books jsonb:='{}'::jsonb; pre_s bigint; pre_b bigint; qty bigint; px bigint; exit_n numeric; lp numeric; sp numeric; net numeric;
  principal_after numeric; surplus_after numeric; pool_after numeric; decision_unix bigint; cancel_hold bigint:=0;
- close_kind boolean; effect text; trade text:=''; cancel_id text:=''; cancel_version bigint:=0; ll text:=''; sl text:='';
+ close_kind boolean; partial_kind boolean; effect text; trade text:=''; cancel_id text:=''; cancel_version bigint:=0; ll text:=''; sl text:='';
  lref text:=''; sref text:=''; long_released bigint:=0; short_released bigint:=0;
 BEGIN
  IF session_user<>'bitdx_futures_v2_atomic_exit_executor' OR current_setting('transaction_isolation')<>'serializable'
@@ -606,7 +661,7 @@ BEGIN
  =(rel,ep,book,d->>'writerId',(d->>'writerGeneration')::bigint,d->>'kind',d->>'effectId',d->>'approvalRef',d->>'approvalSha256');
  IF NOT FOUND OR (d->>'version',d->>'releaseRef',d->>'releaseEpoch',d->>'symbol') IS DISTINCT FROM ('3',rel,ep::text,book)
  THEN RAISE EXCEPTION 'exact independently admitted exit plan/proofs required' USING ERRCODE='P8701'; END IF;
- close_kind:=p.kind='WHOLE_PAIRED_CLOSE'; effect:=p.effect_id;
+ close_kind:=p.kind IN('WHOLE_PAIRED_CLOSE','PARTIAL_PAIRED_CLOSE');partial_kind:=p.kind='PARTIAL_PAIRED_CLOSE'; effect:=p.effect_id;
  IF jsonb_typeof(proofs) IS DISTINCT FROM 'array' OR jsonb_array_length(proofs)<>CASE WHEN close_kind THEN 5 ELSE 2 END
  THEN RAISE EXCEPTION 'exact independent exit proof roster required' USING ERRCODE='P8701'; END IF;
  SELECT count(*),count(DISTINCT x->>'signerRef'),count(DISTINCT x->>'keySha256') INTO proof_count,distinct_refs,distinct_keys FROM jsonb_array_elements(proofs) x
@@ -668,6 +723,14 @@ BEGIN
   a:=bitdx_v2_authority.atomic_v3_exit_leg_v1(rel,ep,book,d->'first','LONG',true);
   b:=bitdx_v2_authority.atomic_v3_exit_leg_v1(rel,ep,book,d->'second','SHORT',true);
   qty:=a.qty_raw;px:=(d->>'priceRaw')::bigint;trade:=d->>'tradeId';ll:=a.lot_id;sl:=b.lot_id;
+  IF partial_kind THEN
+   IF coalesce(d->>'closeQtyRaw','') !~ '^[1-9][0-9]{0,18}$' THEN RAISE EXCEPTION 'explicit partial close quantity required' USING ERRCODE='P8703'; END IF;
+   qty:=(d->>'closeQtyRaw')::bigint;
+   ar:=bitdx_v2_authority.atomic_v3_partial_allocation_v1(a,qty);br:=bitdx_v2_authority.atomic_v3_partial_allocation_v1(b,qty);
+  ELSE
+   IF d ? 'closeQtyRaw' THEN RAISE EXCEPTION 'whole close takes exact current residual' USING ERRCODE='P8703'; END IF;
+   ar:=a;br:=b;
+  END IF;
   lref:=d->'first'->>'instructionRef';sref:=d->'second'->>'instructionRef';
   IF a.owner_id=b.owner_id OR a.lot_id=b.lot_id OR a.qty_raw<>b.qty_raw OR px IS NULL OR px<=0 OR trade IS NULL OR trade=''
   OR lref IS NULL OR lref='' OR sref IS NULL OR sref='' OR lref=sref
@@ -684,9 +747,9 @@ BEGIN
   IS DISTINCT FROM (d->'clearing'->>'ownerId',d->'clearing'->>'custodyRef',d->'clearing'->>'version',d->'clearing'->>'custodySha256',d->'clearing'->>'principalRaw',d->'clearing'->>'surplusRaw',d->'clearing'->>'fundedRaw')
   THEN RAISE EXCEPTION 'actual independently prefunded same-contract clearing unavailable' USING ERRCODE='P8701'; END IF;
   PERFORM bitdx_v2_authority.atomic_v3_check_clearing(pool);
-  exit_n:=div(qty::numeric*px,10000000000);lp:=exit_n-a.entry_notional_raw;sp:=b.entry_notional_raw-exit_n;net:=lp+sp;
-  IF exit_n<=0 OR lp>9223372036854775807 OR sp>9223372036854775807 OR -lp>a.risk_raw OR -sp>b.risk_raw
-  OR a.total_before+lp<a.held_before-a.risk_raw-a.fee_raw OR b.total_before+sp<b.held_before-b.risk_raw-b.fee_raw
+  exit_n:=div(qty::numeric*px,10000000000);lp:=exit_n-ar.entry_notional_raw;sp:=br.entry_notional_raw-exit_n;net:=lp+sp;
+  IF exit_n<=0 OR lp>9223372036854775807 OR sp>9223372036854775807 OR -lp>ar.risk_raw OR -sp>br.risk_raw
+  OR a.total_before+lp<a.held_before-ar.risk_raw-ar.fee_raw OR b.total_before+sp<b.held_before-br.risk_raw-br.fee_raw
   OR net>pool.principal_raw::numeric+pool.surplus_raw
   THEN RAISE EXCEPTION 'whole paired close cannot fully fund exact atom payout' USING ERRCODE='P8702'; END IF;
   IF net>=0 THEN surplus_after:=greatest(0,pool.surplus_raw-net);principal_after:=pool.principal_raw-greatest(0,net-pool.surplus_raw);
@@ -695,18 +758,24 @@ BEGIN
   IF principal_after<0 OR surplus_after<0 OR pool_after>9223372036854775807
   OR net+principal_after-pool.principal_raw+surplus_after-pool.surplus_raw<>0
   THEN RAISE EXCEPTION 'exact dedicated clearing conservation failed' USING ERRCODE='P8702'; END IF;
-  long_released:=a.risk_raw+a.fee_raw;short_released:=b.risk_raw+b.fee_raw;
+  long_released:=ar.risk_raw+ar.fee_raw;short_released:=br.risk_raw+br.fee_raw;
   INSERT INTO bitdx_v2_authority.atomic_v3_exit_instruction_refs VALUES(lref,p.action_ref),(sref,p.action_ref);
-  INSERT INTO bitdx_v2_authority.atomic_v3_consumed_lots VALUES(a.lot_id,p.action_ref,a.version,pg_current_xact_id()),(b.lot_id,p.action_ref,b.version,pg_current_xact_id());
-  PERFORM bitdx_v2_authority.atomic_v3_exit_posting(p.action_ref,rel,ep,a,lp::bigint);
-  PERFORM bitdx_v2_authority.atomic_v3_exit_posting(p.action_ref,rel,ep,b,sp::bigint);
+  IF partial_kind THEN
+   INSERT INTO bitdx_v2_authority.atomic_v3_lot_slices VALUES
+   (a.lot_id,p.action_ref,a.version,a.version+1,a.qty_raw,a.qty_raw-qty,a.entry_notional_raw,a.entry_notional_raw-ar.entry_notional_raw,a.risk_raw,a.risk_raw-ar.risk_raw,a.fee_raw,a.fee_raw-ar.fee_raw,pg_current_xact_id()),
+   (b.lot_id,p.action_ref,b.version,b.version+1,b.qty_raw,b.qty_raw-qty,b.entry_notional_raw,b.entry_notional_raw-br.entry_notional_raw,b.risk_raw,b.risk_raw-br.risk_raw,b.fee_raw,b.fee_raw-br.fee_raw,pg_current_xact_id());
+  ELSE
+   INSERT INTO bitdx_v2_authority.atomic_v3_consumed_lots VALUES(a.lot_id,p.action_ref,a.version,pg_current_xact_id()),(b.lot_id,p.action_ref,b.version,pg_current_xact_id());
+  END IF;
+  PERFORM bitdx_v2_authority.atomic_v3_exit_posting(p.action_ref,rel,ep,ar,lp::bigint);
+  PERFORM bitdx_v2_authority.atomic_v3_exit_posting(p.action_ref,rel,ep,br,sp::bigint);
   UPDATE bitdx_v2_authority.atomic_v3_clearing x SET principal_raw=principal_after::bigint,surplus_raw=surplus_after::bigint,version=version+1
   WHERE (x.release_ref,x.release_epoch,x.symbol,x.version)=(rel,ep,book,pool.version);
   IF NOT FOUND THEN RAISE EXCEPTION 'dedicated clearing CAS failed' USING ERRCODE='P8701'; END IF;
  ELSE
   IF d->'second' IS DISTINCT FROM 'null'::jsonb OR d->'clearing' IS DISTINCT FROM 'null'::jsonb
   OR d->>'priceRaw' IS DISTINCT FROM '0' OR d->>'tradeId' IS DISTINCT FROM '' OR d->>'makerSide' IS DISTINCT FROM ''
-  OR d->>'matchEvidenceRef' IS DISTINCT FROM '' OR d->>'matchEvidenceSha256' IS DISTINCT FROM ''
+  OR d->>'matchEvidenceRef' IS DISTINCT FROM '' OR d->>'matchEvidenceSha256' IS DISTINCT FROM '' OR d ? 'closeQtyRaw'
   THEN RAISE EXCEPTION 'only exact current resting remainder cancellation' USING ERRCODE='P8703'; END IF;
   a:=bitdx_v2_authority.atomic_v3_exit_leg_v1(rel,ep,book,d->'first','',false);
   qty:=a.qty_raw;cancel_hold:=a.risk_raw+a.fee_raw;cancel_id:=a.order_id;cancel_version:=a.version+1;
@@ -721,11 +790,14 @@ BEGIN
  THEN RAISE EXCEPTION 'dedicated exit approval expired' USING ERRCODE='P8701'; END IF;
  -- Original result and same-Tx amount ledger evidence; not reconstructed
  -- from caller bytes. Zero execution fee is the explicitly narrow scope.
- result_bytes:=convert_to(jsonb_build_object('version',3,'kind',p.kind,'actionRef',p.action_ref,'effectId',effect,'planSha256',encode(plan_hash,'hex'),
+ result:=jsonb_build_object('version',3,'kind',p.kind,'actionRef',p.action_ref,'effectId',effect,'planSha256',encode(plan_hash,'hex'),
  'status','COMMITTED','writerGeneration',gen,'decisionUnix',decision_unix,'qtyRaw',qty,'canceledOrderId',cancel_id,'canceledVersion',cancel_version,
  'cancelHeldReleased',cancel_hold,'longLotId',ll,'shortLotId',sl,'tradeId',trade,'longPnlRaw',lp,'shortPnlRaw',sp,
  'longHeldReleased',long_released,'shortHeldReleased',short_released,'poolPrincipalAfter',principal_after,'poolSurplusAfter',surplus_after,
- 'poolVersionAfter',CASE WHEN close_kind THEN pool.version+1 ELSE 0 END,'executionFeeRaw',0)::text,'UTF8');
+ 'poolVersionAfter',CASE WHEN close_kind THEN pool.version+1 ELSE 0 END,'executionFeeRaw',0);
+ IF partial_kind THEN result:=result||jsonb_build_object('slice',jsonb_build_object('long',bitdx_v2_authority.atomic_v3_partial_slice_json(a,ar),
+ 'short',bitdx_v2_authority.atomic_v3_partial_slice_json(b,br))); END IF;
+ result_bytes:=convert_to(result::text,'UTF8');
  result_hash:=sha256(result_bytes);
  INSERT INTO bitdx_v2_authority.atomic_v3_exit_receipts VALUES(p.action_ref,effect,plan_hash,result_bytes,result_hash,pg_current_xact_id(),p.kind,qty,
  CASE WHEN close_kind THEN NULL ELSE a.order_id END,CASE WHEN close_kind THEN NULL ELSE a.version END,CASE WHEN close_kind THEN NULL ELSE cancel_version END,CASE WHEN close_kind THEN NULL ELSE cancel_hold END,
@@ -756,7 +828,7 @@ CREATE FUNCTION bitdx_v2_authority.check_atomic_v3_exit_commit()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,bitdx_v2_authority,pg_temp AS $commit$
 DECLARE p bitdx_v2_authority.atomic_v3_exit_intake%ROWTYPE; s bitdx_v2_authority.atomic_v3_scope%ROWTYPE; w bitdx_v2_authority.atomic_v3_exit_witness%ROWTYPE;
  e bitdx_v2_authority.atomic_v3_exit_outbox%ROWTYPE; posting bitdx_v2_authority.atomic_v3_exit_postings%ROWTYPE; c bitdx_v2_authority.atomic_v3_custody%ROWTYPE;
- pool bitdx_v2_authority.atomic_v3_clearing%ROWTYPE; d jsonb; party jsonb; n bigint:=0;
+ pool bitdx_v2_authority.atomic_v3_clearing%ROWTYPE; slice bitdx_v2_authority.atomic_v3_lot_slices%ROWTYPE; d jsonb; party jsonb; n bigint:=0; expected_release numeric;
 BEGIN
  IF session_user<>'bitdx_futures_v2_atomic_exit_executor' OR current_setting('transaction_isolation')<>'serializable' OR current_setting('transaction_read_only')<>'off'
  THEN RAISE EXCEPTION 'controlled dedicated exit deferred check required' USING ERRCODE='P8701'; END IF;
@@ -785,8 +857,18 @@ BEGIN
   =(NEW.action_ref,party->>'ownerId',party->>'custodyRef',(party->>'custodyVersion')::bigint,NEW.tx_id);
   SELECT * INTO STRICT c FROM bitdx_v2_authority.atomic_v3_custody z WHERE (z.release_ref,z.release_epoch,z.owner_id,z.custody_ref,z.revision,z.total_raw,z.held_raw)
   =(s.release_ref,s.release_epoch,posting.owner_id,posting.custody_ref,posting.revision_after,posting.total_after,posting.held_after);
+  IF NEW.kind='PARTIAL_PAIRED_CLOSE' THEN
+   SELECT * INTO STRICT slice FROM bitdx_v2_authority.atomic_v3_lot_slices z WHERE (z.action_ref,z.lot_id,z.version_before,z.qty_before,z.basis_before,z.risk_before,z.fee_before,z.tx_id)
+   =(NEW.action_ref,party->>'lotId',(party->>'version')::bigint,(party->>'qtyRaw')::bigint,(party->>'entryNotionalRaw')::bigint,
+   (party->>'riskRaw')::bigint,(party->>'feeRaw')::bigint,NEW.tx_id);
+   IF slice.qty_before-slice.qty_after<>NEW.qty_raw OR NOT EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_live_lots z
+    WHERE (z.lot_id,z.version,z.qty_raw,z.entry_notional_raw,z.risk_raw,z.fee_raw)
+    =(slice.lot_id,slice.version_after,slice.qty_after,slice.basis_after,slice.risk_after,slice.fee_after))
+   THEN RAISE EXCEPTION 'dedicated partial exact residual lineage mismatch' USING ERRCODE='P8701'; END IF;
+   expected_release:=slice.risk_before::numeric-slice.risk_after+slice.fee_before-slice.fee_after;
+  ELSE expected_release:=(party->>'riskRaw')::numeric+(party->>'feeRaw')::numeric; END IF;
   IF posting.total_after-posting.total_before<>CASE WHEN NEW.kind='CANCEL' THEN 0 WHEN party->>'side'='LONG' THEN NEW.long_pnl_raw ELSE NEW.short_pnl_raw END
-  OR posting.held_before-posting.held_after<>(party->>'riskRaw')::numeric+(party->>'feeRaw')::numeric
+  OR posting.held_before-posting.held_after<>expected_release
   THEN RAISE EXCEPTION 'dedicated actual exit monetary posting mismatch' USING ERRCODE='P8701'; END IF;
   PERFORM bitdx_v2_authority.atomic_v3_check_custody(c);
   n:=n+1;
@@ -797,15 +879,24 @@ BEGIN
   IF n<>1 OR NOT EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_orders o WHERE (o.order_id,o.state,o.version,o.remaining_raw,o.canceled_raw,o.risk_raw,o.fee_raw)
   =(NEW.cancel_order_id,'CANCELED',NEW.cancel_version_after,0,NEW.qty_raw,0,0))
   OR EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_consumed_lots z WHERE z.action_ref=NEW.action_ref)
+  OR EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_lot_slices z WHERE z.action_ref=NEW.action_ref)
   THEN RAISE EXCEPTION 'dedicated cancellation lineage mismatch' USING ERRCODE='P8701'; END IF;
  ELSE
   SELECT * INTO STRICT pool FROM bitdx_v2_authority.atomic_v3_clearing k WHERE (k.release_ref,k.release_epoch,k.symbol,k.version,k.principal_raw,k.surplus_raw)
   =(s.release_ref,s.release_epoch,s.symbol,NEW.pool_version_after,NEW.pool_principal_after,NEW.pool_surplus_after)
   AND k.active AND k.approved_until>clock_timestamp();
-  IF n<>2 OR (SELECT count(*) FROM bitdx_v2_authority.atomic_v3_consumed_lots l WHERE l.action_ref=NEW.action_ref AND l.tx_id=NEW.tx_id AND
-   ((l.lot_id,l.lot_version)=(NEW.long_lot_id,(d->'first'->>'version')::bigint) OR (l.lot_id,l.lot_version)=(NEW.short_lot_id,(d->'second'->>'version')::bigint)))<>2
-  OR (SELECT count(*) FROM bitdx_v2_authority.atomic_v3_consumed_lots l WHERE l.action_ref=NEW.action_ref)<>2
-  THEN RAISE EXCEPTION 'dedicated full lot exit lineage mismatch' USING ERRCODE='P8701'; END IF;
+  IF NEW.kind='PARTIAL_PAIRED_CLOSE' THEN
+   IF n<>2 OR (SELECT count(*) FROM bitdx_v2_authority.atomic_v3_lot_slices z WHERE z.action_ref=NEW.action_ref AND z.tx_id=NEW.tx_id)<>2
+   OR (SELECT count(*) FROM bitdx_v2_authority.atomic_v3_lot_slices z WHERE z.action_ref=NEW.action_ref)<>2
+   OR EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_consumed_lots z WHERE z.action_ref=NEW.action_ref)
+   THEN RAISE EXCEPTION 'dedicated partial lot exit lineage mismatch' USING ERRCODE='P8701'; END IF;
+  ELSE
+   IF n<>2 OR (SELECT count(*) FROM bitdx_v2_authority.atomic_v3_consumed_lots l WHERE l.action_ref=NEW.action_ref AND l.tx_id=NEW.tx_id AND
+    ((l.lot_id,l.lot_version)=(NEW.long_lot_id,(d->'first'->>'version')::bigint) OR (l.lot_id,l.lot_version)=(NEW.short_lot_id,(d->'second'->>'version')::bigint)))<>2
+   OR (SELECT count(*) FROM bitdx_v2_authority.atomic_v3_consumed_lots l WHERE l.action_ref=NEW.action_ref)<>2
+   OR EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_lot_slices z WHERE z.action_ref=NEW.action_ref)
+   THEN RAISE EXCEPTION 'dedicated full lot exit lineage mismatch' USING ERRCODE='P8701'; END IF;
+  END IF;
   PERFORM bitdx_v2_authority.atomic_v3_check_clearing(pool);
  END IF;
  IF w.post_book_bytes IS DISTINCT FROM bitdx_v2_authority.atomic_v3_book_image(s.release_ref,s.release_epoch,s.symbol,s.book_seq)
@@ -818,12 +909,46 @@ CREATE CONSTRAINT TRIGGER atomic_v3_exit_commit AFTER INSERT ON bitdx_v2_authori
 
 -- No ad-hoc clearing mutation: a same-Tx immutable close movement must
 -- exactly account for each revision; pure terminal revocation is separate.
+-- Neither a later naked slice nor a naked terminal marker may attach to
+-- an old receipt. Exact original lot / preceding slice chain is rechecked
+-- at the controlled deferred end-of-transaction boundary.
+CREATE FUNCTION bitdx_v2_authority.check_atomic_v3_lot_exit_lineage()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,bitdx_v2_authority,pg_temp AS $lineage$
+DECLARE original bitdx_v2_authority.atomic_v3_lots%ROWTYPE; previous bitdx_v2_authority.atomic_v3_lot_slices%ROWTYPE;
+ receipt bitdx_v2_authority.atomic_v3_exit_receipts%ROWTYPE; prior_version bigint; prior_qty bigint; prior_basis bigint; prior_risk bigint; prior_fee bigint;
+BEGIN
+ IF session_user<>'bitdx_futures_v2_atomic_exit_executor' OR NEW.tx_id<>pg_current_xact_id()
+ THEN RAISE EXCEPTION 'controlled exact atomic lot exit lineage required' USING ERRCODE='P8701'; END IF;
+ SELECT * INTO STRICT receipt FROM bitdx_v2_authority.atomic_v3_exit_receipts x WHERE x.action_ref=NEW.action_ref AND x.tx_id=NEW.tx_id;
+ IF NEW.lot_id NOT IN(receipt.long_lot_id,receipt.short_lot_id)
+ THEN RAISE EXCEPTION 'atomic lot exit does not match receipt' USING ERRCODE='P8701'; END IF;
+ SELECT * INTO STRICT original FROM bitdx_v2_authority.atomic_v3_lots x WHERE x.lot_id=NEW.lot_id;
+ IF TG_TABLE_NAME='atomic_v3_lot_slices' THEN prior_version:=NEW.version_before; ELSE prior_version:=NEW.lot_version; END IF;
+ IF prior_version=original.version THEN prior_qty:=original.qty_raw;prior_basis:=original.entry_notional_raw::bigint;prior_risk:=original.risk_raw;prior_fee:=original.fee_raw;
+ ELSE
+  SELECT * INTO STRICT previous FROM bitdx_v2_authority.atomic_v3_lot_slices x WHERE x.lot_id=NEW.lot_id AND x.version_after=prior_version;
+  prior_qty:=previous.qty_after;prior_basis:=previous.basis_after;prior_risk:=previous.risk_after;prior_fee:=previous.fee_after;
+ END IF;
+ IF TG_TABLE_NAME='atomic_v3_lot_slices' THEN
+  IF receipt.kind<>'PARTIAL_PAIRED_CLOSE' OR (NEW.qty_before,NEW.basis_before,NEW.risk_before,NEW.fee_before) IS DISTINCT FROM (prior_qty,prior_basis,prior_risk,prior_fee)
+  OR NEW.qty_before-NEW.qty_after<>receipt.qty_raw OR EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_consumed_lots x WHERE x.lot_id=NEW.lot_id)
+  THEN RAISE EXCEPTION 'atomic partial lot chain/basis mismatch' USING ERRCODE='P8701'; END IF;
+ ELSE
+  IF receipt.kind<>'WHOLE_PAIRED_CLOSE' OR receipt.qty_raw<>prior_qty
+  OR EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_lot_slices x WHERE x.lot_id=NEW.lot_id AND x.version_after>prior_version)
+  THEN RAISE EXCEPTION 'atomic final lot residual mismatch' USING ERRCODE='P8701'; END IF;
+ END IF;
+ RETURN NULL;
+END $lineage$;
+CREATE CONSTRAINT TRIGGER atomic_v3_partial_lot_lineage AFTER INSERT ON bitdx_v2_authority.atomic_v3_lot_slices DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION bitdx_v2_authority.check_atomic_v3_lot_exit_lineage();
+CREATE CONSTRAINT TRIGGER atomic_v3_final_lot_lineage AFTER INSERT ON bitdx_v2_authority.atomic_v3_consumed_lots DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION bitdx_v2_authority.check_atomic_v3_lot_exit_lineage();
+
 CREATE FUNCTION bitdx_v2_authority.check_atomic_v3_clearing_commit()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,bitdx_v2_authority,pg_temp AS $clearing$
 BEGIN
  IF (NEW.version,NEW.principal_raw,NEW.surplus_raw) IS DISTINCT FROM (OLD.version,OLD.principal_raw,OLD.surplus_raw) THEN
   IF session_user<>'bitdx_futures_v2_atomic_exit_executor' OR NOT EXISTS(SELECT FROM bitdx_v2_authority.atomic_v3_exit_receipts e JOIN bitdx_v2_authority.atomic_v3_exit_intake p USING(action_ref)
-  WHERE (p.release_ref,p.release_epoch,p.symbol,p.kind)=(NEW.release_ref,NEW.release_epoch,NEW.symbol,'WHOLE_PAIRED_CLOSE') AND e.tx_id=pg_current_xact_id()
+  WHERE (p.release_ref,p.release_epoch,p.symbol)=(NEW.release_ref,NEW.release_epoch,NEW.symbol) AND p.kind IN('WHOLE_PAIRED_CLOSE','PARTIAL_PAIRED_CLOSE') AND e.tx_id=pg_current_xact_id()
   AND (e.pool_version_after,e.pool_principal_before,e.pool_principal_after,e.pool_surplus_before,e.pool_surplus_after)
   =(NEW.version,OLD.principal_raw,NEW.principal_raw,OLD.surplus_raw,NEW.surplus_raw))
   THEN RAISE EXCEPTION 'dedicated clearing movement lacks exact same-Tx exit receipt' USING ERRCODE='P8701'; END IF;
@@ -869,6 +994,8 @@ REVOKE ALL ON FUNCTION bitdx_v2_authority.guard_atomic_v3_clearing_owner(),bitdx
  bitdx_v2_authority.atomic_v3_check_clearing(bitdx_v2_authority.atomic_v3_clearing),
  bitdx_v2_authority.atomic_v3_exit_posting(text,text,bigint,bitdx_v2_authority.atomic_v3_exit_leg,bigint),
  bitdx_v2_authority.execute_atomic_v3_exit_v1(text,bigint,text,text,bigint,bytea,bytea,bytea,text,bytea,bytea,bytea),
- bitdx_v2_authority.check_atomic_v3_exit_commit(),bitdx_v2_authority.check_atomic_v3_clearing_commit(),
+ bitdx_v2_authority.atomic_v3_partial_allocation_v1(bitdx_v2_authority.atomic_v3_exit_leg,bigint),
+ bitdx_v2_authority.atomic_v3_partial_slice_json(bitdx_v2_authority.atomic_v3_exit_leg,bitdx_v2_authority.atomic_v3_exit_leg),
+ bitdx_v2_authority.check_atomic_v3_exit_commit(),bitdx_v2_authority.check_atomic_v3_lot_exit_lineage(),bitdx_v2_authority.check_atomic_v3_clearing_commit(),
  bitdx_v2_authority.read_atomic_v3_exit_v1(text,bigint,text,text,bigint,bytea,bytea) FROM PUBLIC;
 COMMIT;
