@@ -37,7 +37,7 @@ type dedicatedBI2XV4Config struct {
 var errDedicatedBI2XV4 = errors.New("invalid dedicated BI2X V4-only private wallet configuration or protected role")
 
 func dedicatedBI2XV4Exclusive(cfg config) bool {
-	return cfg.DedicatedBI2XV4 != nil && cfg.DedicatedNativePrestate == nil && cfg.DedicatedV3 == nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
+	return cfg.DedicatedBI2XV4 != nil && cfg.DedicatedFeeV5Current == nil && cfg.DedicatedNativePrestate == nil && cfg.DedicatedV3 == nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
 }
 func runDedicatedBI2XV4(ctx context.Context, cmd string, cfg config, status io.Writer) error {
 	if !dedicatedBI2XV4Exclusive(cfg) {

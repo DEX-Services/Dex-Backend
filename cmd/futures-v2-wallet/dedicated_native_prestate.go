@@ -23,7 +23,7 @@ type dedicatedNativePrestateConfig struct {
 var errDedicatedNativePrestate = errors.New("invalid dedicated current native prestate read-only wallet configuration or protected role")
 
 func dedicatedNativePrestateExclusive(cfg config) bool {
-	return cfg.DedicatedNativePrestate != nil && cfg.DedicatedV3 == nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
+	return cfg.DedicatedNativePrestate != nil && cfg.DedicatedFeeV5Current == nil && cfg.DedicatedV3 == nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
 }
 func runDedicatedNativePrestate(ctx context.Context, cmd string, cfg config, status io.Writer) error {
 	if !dedicatedNativePrestateExclusive(cfg) {

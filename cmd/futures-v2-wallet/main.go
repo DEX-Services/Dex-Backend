@@ -102,6 +102,7 @@ type config struct {
 	DedicatedBI2XV4         *dedicatedBI2XV4Config         `json:"dedicatedBI2XV4,omitempty"`
 	DedicatedBI2XV4Exit     *dedicatedBI2XV4ExitConfig     `json:"dedicatedBI2XV4Exit,omitempty"`
 	DedicatedNativePrestate *dedicatedNativePrestateConfig `json:"dedicatedNativePrestate,omitempty"`
+	DedicatedFeeV5Current   *dedicatedFeeV5CurrentConfig   `json:"dedicatedFeeV5Current,omitempty"`
 }
 
 func main() {
@@ -124,6 +125,9 @@ func run(ctx context.Context, args []string, status io.Writer) error {
 	cfg, err := loadConfig(args[2])
 	if err != nil {
 		return err
+	}
+	if cfg.DedicatedFeeV5Current != nil {
+		return runDedicatedFeeV5Current(ctx, args[0], cfg, status)
 	}
 	if cfg.DedicatedNativePrestate != nil {
 		return runDedicatedNativePrestate(ctx, args[0], cfg, status)
@@ -246,7 +250,7 @@ func decodeWalletConfig(raw []byte) (config, error) {
 		return cfg, errors.New("invalid Futures V2 wallet config")
 	}
 	for key, value := range fields {
-		if (strings.EqualFold(key, "dedicatedV3") || strings.EqualFold(key, "dedicatedBI2XV4") || strings.EqualFold(key, "dedicatedBI2XV4Exit") || strings.EqualFold(key, "dedicatedNativePrestate")) && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+		if (strings.EqualFold(key, "dedicatedV3") || strings.EqualFold(key, "dedicatedBI2XV4") || strings.EqualFold(key, "dedicatedBI2XV4Exit") || strings.EqualFold(key, "dedicatedNativePrestate") || strings.EqualFold(key, "dedicatedFeeV5Current")) && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			return cfg, errors.New("invalid dedicated V3 wallet configuration")
 		}
 	}
