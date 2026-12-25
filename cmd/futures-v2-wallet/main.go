@@ -105,6 +105,7 @@ type config struct {
 	DedicatedFeeV5Current      *dedicatedFeeV5CurrentConfig      `json:"dedicatedFeeV5Current,omitempty"`
 	DedicatedHistoricalRelease *dedicatedHistoricalReleaseConfig `json:"dedicatedHistoricalRelease,omitempty"`
 	DedicatedFeeV5Exit         *dedicatedFeeV5ExitConfig         `json:"dedicatedFeeV5Exit,omitempty"`
+	DedicatedCrossV6Read       *dedicatedCrossV6ReadConfig       `json:"dedicatedCrossV6Read,omitempty"`
 }
 
 func main() {
@@ -127,6 +128,9 @@ func run(ctx context.Context, args []string, status io.Writer) error {
 	cfg, err := loadConfig(args[2])
 	if err != nil {
 		return err
+	}
+	if cfg.DedicatedCrossV6Read != nil {
+		return runDedicatedCrossV6Read(ctx, args[0], cfg, status)
 	}
 	if cfg.DedicatedFeeV5Exit != nil {
 		return runDedicatedFeeV5Exit(ctx, args[0], cfg, status)
@@ -258,7 +262,7 @@ func decodeWalletConfig(raw []byte) (config, error) {
 		return cfg, errors.New("invalid Futures V2 wallet config")
 	}
 	for key, value := range fields {
-		if (strings.EqualFold(key, "dedicatedV3") || strings.EqualFold(key, "dedicatedBI2XV4") || strings.EqualFold(key, "dedicatedBI2XV4Exit") || strings.EqualFold(key, "dedicatedNativePrestate") || strings.EqualFold(key, "dedicatedFeeV5Current") || strings.EqualFold(key, "dedicatedHistoricalRelease") || strings.EqualFold(key, "dedicatedFeeV5Exit")) && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+		if (strings.EqualFold(key, "dedicatedV3") || strings.EqualFold(key, "dedicatedBI2XV4") || strings.EqualFold(key, "dedicatedBI2XV4Exit") || strings.EqualFold(key, "dedicatedNativePrestate") || strings.EqualFold(key, "dedicatedFeeV5Current") || strings.EqualFold(key, "dedicatedHistoricalRelease") || strings.EqualFold(key, "dedicatedFeeV5Exit") || strings.EqualFold(key, "dedicatedCrossV6Read")) && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			return cfg, errors.New("invalid dedicated V3 wallet configuration")
 		}
 	}

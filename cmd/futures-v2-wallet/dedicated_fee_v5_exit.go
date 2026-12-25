@@ -38,7 +38,7 @@ type dedicatedFeeV5ExitConfig struct {
 var errDedicatedFeeV5Exit = errors.New("invalid dedicated fee V5 exit-only private wallet configuration or protected role")
 
 func dedicatedFeeV5ExitExclusive(cfg config) bool {
-	return cfg.DedicatedFeeV5Exit != nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DedicatedHistoricalRelease == nil && cfg.DedicatedFeeV5Current == nil && cfg.DedicatedNativePrestate == nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedV3 == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
+	return cfg.DedicatedFeeV5Exit != nil && cfg.DedicatedCrossV6Read == nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DedicatedHistoricalRelease == nil && cfg.DedicatedFeeV5Current == nil && cfg.DedicatedNativePrestate == nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedV3 == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
 }
 func runDedicatedFeeV5Exit(ctx context.Context, cmd string, cfg config, status io.Writer) error {
 	if !dedicatedFeeV5ExitExclusive(cfg) {
