@@ -79,7 +79,7 @@ type dedicatedV3Config struct {
 var errDedicatedV3 = errors.New("invalid dedicated V3-only private wallet configuration or protected role")
 
 func dedicatedV3Exclusive(cfg config) bool {
-	return cfg.DedicatedV3 != nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
+	return cfg.DedicatedV3 != nil && cfg.DedicatedNativePrestate == nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
 }
 func runDedicatedV3(ctx context.Context, cmd string, cfg config, status io.Writer) error {
 	if !dedicatedV3Exclusive(cfg) {
