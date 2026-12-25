@@ -13,6 +13,16 @@ func TestDedicatedHistoricalReleaseDefaultOffAndExclusion(t *testing.T) {
 	if e := runDedicatedHistoricalRelease(context.Background(), "serve", c, &b); e != nil || !strings.Contains(b.String(), "disabled") {
 		t.Fatal(e)
 	}
+	c.DedicatedHistoricalRelease.FeeCumulativeExitAware = true
+	c.DedicatedHistoricalRelease.Lane = "STOCK_ZERO_V3"
+	if e := runDedicatedHistoricalRelease(context.Background(), "serve", c, &b); e == nil {
+		t.Fatal("cumulative flag on nonfee historical scope")
+	}
+	c.DedicatedHistoricalRelease.Lane = "STOCK_FEE_V1"
+	if e := runDedicatedHistoricalRelease(context.Background(), "serve", c, &b); e != nil {
+		t.Fatal("fee cumulative default-off", e)
+	}
+	c.DedicatedHistoricalRelease.FeeCumulativeExitAware = false
 	c.DedicatedNativePrestate = &dedicatedNativePrestateConfig{}
 	if dedicatedHistoricalReleaseExclusive(c) || dedicatedNativePrestateExclusive(c) {
 		t.Fatal("read role overlap")

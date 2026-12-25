@@ -116,6 +116,15 @@ func TestPrivateHistoricalReleaseTransportExactScope(t *testing.T) {
 	if o := rr(req(w.HistoricalReleaseOriginalPathV1, wrongBody, g.ClientURI)); o.Code == 200 || reads != 1 {
 		t.Fatal("unrelated original authority read")
 	}
+	cumulative := a
+	cumulative.FeeCumulativeExitAware = true
+	if _, e := NewHistoricalReleasePrivateEndpointV1(g, cumulative); e != nil {
+		t.Fatal("explicit fee cumulative config", e)
+	}
+	cumulative.OriginalPin.Lane = "STOCK_ZERO_V3"
+	if _, e := NewHistoricalReleasePrivateEndpointV1(g, cumulative); e == nil {
+		t.Fatal("cumulative flag on zero-fee historical route")
+	}
 	exec := a
 	exec.ExecuteEnabled = true
 	exec.Execute = func(context.Context, repo.StandardV2WriteIdentity, []byte, w.HistoricalReleaseProofV1) (repo.HistoricalReleaseResultV1, error) {

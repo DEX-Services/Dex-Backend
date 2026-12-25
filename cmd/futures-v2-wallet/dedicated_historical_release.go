@@ -22,6 +22,7 @@ import (
 type dedicatedHistoricalReleaseConfig struct {
 	Enabled                  bool                           `json:"enabled"`
 	ExecuteEnabled           bool                           `json:"executeEnabled"`
+	FeeCumulativeExitAware   bool                           `json:"feeCumulativeExitAware,omitempty"`
 	ExecuteDSNFile           string                         `json:"executeDSNFile,omitempty"`
 	ReadDSNFile              string                         `json:"readDSNFile"`
 	Lane                     string                         `json:"lane"`
@@ -52,7 +53,7 @@ func dedicatedHistoricalReleaseExclusive(cfg config) bool {
 	return cfg.DedicatedHistoricalRelease != nil && cfg.DedicatedFeeV5Exit == nil && cfg.DedicatedFeeV5Current == nil && cfg.DedicatedV3 == nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DedicatedNativePrestate == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
 }
 func runDedicatedHistoricalRelease(ctx context.Context, cmd string, cfg config, status io.Writer) error {
-	if !dedicatedHistoricalReleaseExclusive(cfg) {
+	if !dedicatedHistoricalReleaseExclusive(cfg) || (cfg.DedicatedHistoricalRelease.FeeCumulativeExitAware && cfg.DedicatedHistoricalRelease.Lane != "STOCK_FEE_V1") {
 		return errDedicatedHistoricalRelease
 	}
 	if !cfg.Enabled || !cfg.DedicatedHistoricalRelease.Enabled {
@@ -127,6 +128,9 @@ func prepareDedicatedHistoricalRelease(ctx context.Context, cfg config) (http.Ha
 		return bad()
 	}
 	c, g := cfg.DedicatedHistoricalRelease, cfg.Grants[0]
+	if c.FeeCumulativeExitAware && c.Lane != "STOCK_FEE_V1" {
+		return bad()
+	}
 	if !(c.Lane == "BI2X_ONLY" && g.Contract == "BI2X-BI2XUSD" || (c.Lane == "STOCK_ZERO_V3" || c.Lane == "STOCK_FEE_V1") && feeV5StockSymbol(g.Contract)) || g.ReleaseRef == "" || g.ReleaseEpoch < 1 || !serviceURI(g.ClientURI) || g.ClientURI == cfg.ServerURI || (!c.ExecuteEnabled && c.ExecuteDSNFile != "") {
 		return bad()
 	}
@@ -182,7 +186,7 @@ func prepareDedicatedHistoricalRelease(ctx context.Context, cfg config) (http.Ha
 	}()
 	scope := repo.StandardV2WriteScope{ReleaseRef: g.ReleaseRef, Epoch: g.ReleaseEpoch, SymbolsCSV: g.Contract}
 	original := w.HistoricalReleasePinV1{OwnerID: c.OwnerID, OwnerSignerRef: o.Ref, ReleaseSignerRef: r.Ref, CheckpointSignerRef: cp.Ref, Owner: o.PublicKey, Release: r.PublicKey, Checkpoint: cp.PublicKey, Lane: c.Lane, ReleaseRef: g.ReleaseRef, Symbol: g.Contract, AuthorityRef: c.OriginalAuthorityRef, AuthoritySHA256: c.OriginalAuthoritySHA256, WriterID: c.OriginalWriterID, LeaseSHA256: c.OriginalLeaseSHA256, CheckpointRef: c.OriginalCheckpointRef, ReleaseEpoch: g.ReleaseEpoch, WriterGeneration: c.OriginalWriterGeneration, LatestExpiryUnix: c.OriginalLatestExpiryUnix}
-	a := api.HistoricalReleaseTransportAuthoritiesV1{ExecuteEnabled: c.ExecuteEnabled, OriginalPin: original, OrderID: c.OrderID, ActionRef: c.ActionRef, CurrentAuthorityRef: c.CurrentAuthorityRef, CurrentLatestExpiryUnix: c.CurrentLatestExpiryUnix, CurrentRelease: cr, CurrentCheckpoint: cc, Recovery: recovery, Signer: signer}
+	a := api.HistoricalReleaseTransportAuthoritiesV1{ExecuteEnabled: c.ExecuteEnabled, FeeCumulativeExitAware: c.FeeCumulativeExitAware, OriginalPin: original, OrderID: c.OrderID, ActionRef: c.ActionRef, CurrentAuthorityRef: c.CurrentAuthorityRef, CurrentLatestExpiryUnix: c.CurrentLatestExpiryUnix, CurrentRelease: cr, CurrentCheckpoint: cc, Recovery: recovery, Signer: signer}
 	probe, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	dsn, e := databaseDSNForRole(c.ReadDSNFile, repo.HistoricalReleaseRecoveryRoleV1)

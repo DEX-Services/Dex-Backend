@@ -23,6 +23,7 @@ type HistoricalReleaseObservationSignerV1 interface {
 }
 type HistoricalReleaseTransportAuthoritiesV1 struct {
 	ExecuteEnabled                              bool
+	FeeCumulativeExitAware                      bool
 	Execute                                     func(context.Context, repo.StandardV2WriteIdentity, []byte, w.HistoricalReleaseProofV1) (repo.HistoricalReleaseResultV1, error)
 	ReadOriginal                                func(context.Context, repo.StandardV2WriteIdentity, []byte) ([]byte, error)
 	OriginalPin                                 w.HistoricalReleasePinV1
@@ -109,7 +110,11 @@ func historicalReleaseObserveV1(ctx context.Context, a HistoricalReleaseTranspor
 	}
 	signed.Manifest = bytes.Clone(signed.Manifest)
 	signed.Signature = bytes.Clone(signed.Signature)
-	v, e := w.VerifyHistoricalReleaseRecoveryV1(pin, a.OriginalPin, proof, q.Plan, raw, signed.Manifest, signed.Signature, time.Now().Unix())
+	verify := w.VerifyHistoricalReleaseRecoveryV1
+	if a.FeeCumulativeExitAware {
+		verify = w.VerifyHistoricalReleaseFeeCumulativeRecoveryV1
+	}
+	v, e := verify(pin, a.OriginalPin, proof, q.Plan, raw, signed.Manifest, signed.Signature, time.Now().Unix())
 	if e != nil {
 		return z, 0, repo.ErrStandardV2WriteUnavailable
 	}
@@ -128,6 +133,9 @@ func NewHistoricalReleasePrivateEndpointV1(g StandardV2SettlementEndpointGrant, 
 		return nil, errors.New("exact historical release-only private role required")
 	}
 	o := a.OriginalPin
+	if a.FeeCumulativeExitAware && o.Lane != "STOCK_FEE_V1" {
+		return bad()
+	}
 	if !standardV2SettlementWriter.MatchString(g.Writer) || !standardV2SettlementIdentity.MatchString(g.ReleaseRef) || g.ReleaseEpoch < 1 || !validSettlementClientURI(g.ClientURI) || a.ReadOriginal == nil || !historicalReleaseSignerPresentV1(a.Signer) || o.ReleaseRef != g.ReleaseRef || o.ReleaseEpoch != g.ReleaseEpoch || o.Symbol != g.Contract || !standardV2SettlementIdentity.MatchString(o.OwnerID) || !standardV2SettlementIdentity.MatchString(a.OrderID) || !standardV2SettlementIdentity.MatchString(a.ActionRef) || !standardV2SettlementIdentity.MatchString(a.CurrentAuthorityRef) || a.CurrentLatestExpiryUnix <= time.Now().Unix() || !atomicV3HexDigest(o.LeaseSHA256) || !atomicV3HexDigest(o.AuthoritySHA256) || !standardV2SettlementIdentity.MatchString(o.AuthorityRef) || !standardV2SettlementIdentity.MatchString(o.CheckpointRef) || !standardV2SettlementWriter.MatchString(o.WriterID) || o.WriterGeneration < 1 || o.LatestExpiryUnix <= 0 {
 		return bad()
 	}
