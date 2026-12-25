@@ -41,6 +41,9 @@ type feeVerifiedProofV1 struct {
 }
 
 func verifyFeeAtomicProofV1(pins AtomicV3SignerPins, raw []byte, proof FeeAtomicPlanProofV1, now int64) (feeVerifiedProofV1, error) {
+	return verifyFeeAtomicProofCurrentV1(pins, raw, proof, now, nil)
+}
+func verifyFeeAtomicProofCurrentV1(pins AtomicV3SignerPins, raw []byte, proof FeeAtomicPlanProofV1, now int64, current *w.VerifiedOwnerFeeCurrentRecipientsV1) (feeVerifiedProofV1, error) {
 	var zero feeVerifiedProofV1
 	if len(raw) == 0 || len(raw) > 1<<20 || len(proof.Inner.OwnerSignature) != 64 || len(proof.Inner.PolicySignature) != 64 || len(proof.Inner.CheckpointSignature) != 64 || len(proof.Inner.CheckpointManifest) == 0 || len(proof.Inner.CheckpointManifest) > 8192 ||
 		len(proof.Inner.Makers) > 64 || len(proof.Outer.Makers) > 64 || len(proof.Outer.PolicySignature) != 64 || len(proof.Outer.OwnerSignature) != 64 || len(proof.Outer.TakerTermsSignature) != 64 {
@@ -70,7 +73,19 @@ func verifyFeeAtomicProofV1(pins AtomicV3SignerPins, raw []byte, proof FeeAtomic
 		}
 		op.Makers[i] = w.OwnerFeeMakerProofV1{EffectID: m.EffectID, ConsentSignature: bytes.Clone(m.ConsentSignature), TermsSignature: bytes.Clone(m.TermsSignature)}
 	}
-	p, e := w.DecodeOwnerFeePlanV1(raw)
+	var p w.OwnerFeePlanV1
+	var e error
+	if current == nil {
+		p, e = w.DecodeOwnerFeePlanV1(raw)
+	} else {
+		p, e = current.Plan()
+		if e == nil {
+			b, er := w.EncodeOwnerFeeCurrentRecipientPlanProposalV1(p)
+			if er != nil || !bytes.Equal(b, raw) {
+				return zero, ErrStandardV2WriteInvalid
+			}
+		}
+	}
 	if e != nil {
 		return zero, ErrStandardV2WriteInvalid
 	}
@@ -82,10 +97,19 @@ func verifyFeeAtomicProofV1(pins AtomicV3SignerPins, raw []byte, proof FeeAtomic
 	for ref, pin := range pins.Owners {
 		owners[ref] = w.OwnerFeeSignerPinV1{Ref: pin.Ref, Key: pin.PublicKey}
 	}
-	if !w.VerifyOwnerFeePlanProofV1(raw, op, w.OwnerFeeSignerPinV1{Ref: pins.Policy.Ref, Key: pins.Policy.PublicKey}, owners, now) {
-		return zero, ErrStandardV2WriteConflict
+	policyPin := w.OwnerFeeSignerPinV1{Ref: pins.Policy.Ref, Key: pins.Policy.PublicKey}
+	if current == nil {
+		if !w.VerifyOwnerFeePlanProofV1(raw, op, policyPin, owners, now) {
+			return zero, ErrStandardV2WriteConflict
+		}
+		_, e = w.DecodeOwnerFeeCheckpointV5(ip.CheckpointManifest, p)
+	} else {
+		if !current.VerifyPlanProof(op, policyPin, w.OwnerFeeSignerPinV1{Ref: pins.Checkpoint.Ref, Key: pins.Checkpoint.PublicKey}, owners, now) {
+			return zero, ErrStandardV2WriteConflict
+		}
+		_, e = current.DecodeCheckpoint(ip.CheckpointManifest)
 	}
-	if _, e = w.DecodeOwnerFeeCheckpointV5(ip.CheckpointManifest, p); e != nil || !ed25519.Verify(pins.Checkpoint.PublicKey, append([]byte(w.OwnerFeeCheckpointDomainV5), ip.CheckpointManifest...), ip.CheckpointSignature) {
+	if e != nil || !ed25519.Verify(pins.Checkpoint.PublicKey, append([]byte(w.OwnerFeeCheckpointDomainV5), ip.CheckpointManifest...), ip.CheckpointSignature) {
 		return zero, ErrStandardV2WriteConflict
 	}
 	owner, ok := pins.Owners[plan.Intent.OwnerID]
