@@ -80,26 +80,27 @@ type publicationConfig struct {
 }
 
 type config struct {
-	Version                int                    `json:"version"`
-	Enabled                bool                   `json:"enabled"`
-	Listen                 string                 `json:"listen"`
-	ServerName             string                 `json:"serverName"`
-	ServerURI              string                 `json:"serverURI"`
-	CertificateFile        string                 `json:"certificateFile"`
-	PrivateKeyFile         string                 `json:"privateKeyFile"`
-	ServerCAFile           string                 `json:"serverCAFile"`
-	ClientCAFile           string                 `json:"clientCAFile"`
-	DatabaseDSNFile        string                 `json:"databaseDSNFile"`
-	OwnedOpeningSettlement bool                   `json:"ownedOpeningSettlement,omitempty"`
-	Grants                 []grantConfig          `json:"grants"`
-	Recovery               *recoveryConfig        `json:"recovery,omitempty"`
-	OwnedAuthority         *ownedAuthorityConfig  `json:"ownedAuthority,omitempty"`
-	OpeningResolver        *openingResolverConfig `json:"openingResolver,omitempty"`
-	OwnedCancel            *ownedCancelConfig     `json:"ownedCancel,omitempty"`
-	ApprovedClose          *approvedCloseConfig   `json:"approvedClose,omitempty"`
-	Publication            *publicationConfig     `json:"publication,omitempty"`
-	DedicatedV3            *dedicatedV3Config     `json:"dedicatedV3,omitempty"`
-	DedicatedBI2XV4        *dedicatedBI2XV4Config `json:"dedicatedBI2XV4,omitempty"`
+	Version                int                        `json:"version"`
+	Enabled                bool                       `json:"enabled"`
+	Listen                 string                     `json:"listen"`
+	ServerName             string                     `json:"serverName"`
+	ServerURI              string                     `json:"serverURI"`
+	CertificateFile        string                     `json:"certificateFile"`
+	PrivateKeyFile         string                     `json:"privateKeyFile"`
+	ServerCAFile           string                     `json:"serverCAFile"`
+	ClientCAFile           string                     `json:"clientCAFile"`
+	DatabaseDSNFile        string                     `json:"databaseDSNFile"`
+	OwnedOpeningSettlement bool                       `json:"ownedOpeningSettlement,omitempty"`
+	Grants                 []grantConfig              `json:"grants"`
+	Recovery               *recoveryConfig            `json:"recovery,omitempty"`
+	OwnedAuthority         *ownedAuthorityConfig      `json:"ownedAuthority,omitempty"`
+	OpeningResolver        *openingResolverConfig     `json:"openingResolver,omitempty"`
+	OwnedCancel            *ownedCancelConfig         `json:"ownedCancel,omitempty"`
+	ApprovedClose          *approvedCloseConfig       `json:"approvedClose,omitempty"`
+	Publication            *publicationConfig         `json:"publication,omitempty"`
+	DedicatedV3            *dedicatedV3Config         `json:"dedicatedV3,omitempty"`
+	DedicatedBI2XV4        *dedicatedBI2XV4Config     `json:"dedicatedBI2XV4,omitempty"`
+	DedicatedBI2XV4Exit    *dedicatedBI2XV4ExitConfig `json:"dedicatedBI2XV4Exit,omitempty"`
 }
 
 func main() {
@@ -122,6 +123,9 @@ func run(ctx context.Context, args []string, status io.Writer) error {
 	cfg, err := loadConfig(args[2])
 	if err != nil {
 		return err
+	}
+	if cfg.DedicatedBI2XV4Exit != nil {
+		return runDedicatedBI2XV4Exit(ctx, args[0], cfg, status)
 	}
 	if cfg.DedicatedBI2XV4 != nil {
 		return runDedicatedBI2XV4(ctx, args[0], cfg, status)
@@ -238,7 +242,7 @@ func decodeWalletConfig(raw []byte) (config, error) {
 		return cfg, errors.New("invalid Futures V2 wallet config")
 	}
 	for key, value := range fields {
-		if (strings.EqualFold(key, "dedicatedV3") || strings.EqualFold(key, "dedicatedBI2XV4")) && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+		if (strings.EqualFold(key, "dedicatedV3") || strings.EqualFold(key, "dedicatedBI2XV4") || strings.EqualFold(key, "dedicatedBI2XV4Exit")) && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			return cfg, errors.New("invalid dedicated V3 wallet configuration")
 		}
 	}
