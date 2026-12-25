@@ -39,7 +39,7 @@ type dedicatedBI2XV4ExitConfig struct {
 var errDedicatedBI2XV4Exit = errors.New("invalid dedicated BI2X V4 exit-only private wallet configuration or protected role")
 
 func dedicatedBI2XV4ExitExclusive(cfg config) bool {
-	return cfg.DedicatedBI2XV4Exit != nil && cfg.DedicatedHistoricalRelease == nil && cfg.DedicatedFeeV5Current == nil && cfg.DedicatedNativePrestate == nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedV3 == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
+	return cfg.DedicatedBI2XV4Exit != nil && cfg.DedicatedFeeV5Exit == nil && cfg.DedicatedHistoricalRelease == nil && cfg.DedicatedFeeV5Current == nil && cfg.DedicatedNativePrestate == nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedV3 == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
 }
 func runDedicatedBI2XV4Exit(ctx context.Context, cmd string, cfg config, status io.Writer) error {
 	if !dedicatedBI2XV4ExitExclusive(cfg) {

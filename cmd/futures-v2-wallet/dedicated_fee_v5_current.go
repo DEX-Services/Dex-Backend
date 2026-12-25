@@ -50,7 +50,7 @@ func feeV5StockSymbol(s string) bool {
 	return false
 }
 func dedicatedFeeV5CurrentExclusive(cfg config) bool {
-	return cfg.DedicatedFeeV5Current != nil && cfg.DedicatedHistoricalRelease == nil && cfg.DedicatedV3 == nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DedicatedNativePrestate == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
+	return cfg.DedicatedFeeV5Current != nil && cfg.DedicatedFeeV5Exit == nil && cfg.DedicatedHistoricalRelease == nil && cfg.DedicatedV3 == nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DedicatedNativePrestate == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
 }
 func runDedicatedFeeV5Current(ctx context.Context, cmd string, cfg config, status io.Writer) error {
 	if !dedicatedFeeV5CurrentExclusive(cfg) {

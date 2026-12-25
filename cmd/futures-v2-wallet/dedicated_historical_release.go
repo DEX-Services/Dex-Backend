@@ -49,7 +49,7 @@ type dedicatedHistoricalReleaseConfig struct {
 var errDedicatedHistoricalRelease = errors.New("invalid dedicated historical release-only private wallet configuration or protected role")
 
 func dedicatedHistoricalReleaseExclusive(cfg config) bool {
-	return cfg.DedicatedHistoricalRelease != nil && cfg.DedicatedFeeV5Current == nil && cfg.DedicatedV3 == nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DedicatedNativePrestate == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
+	return cfg.DedicatedHistoricalRelease != nil && cfg.DedicatedFeeV5Exit == nil && cfg.DedicatedFeeV5Current == nil && cfg.DedicatedV3 == nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DedicatedNativePrestate == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
 }
 func runDedicatedHistoricalRelease(ctx context.Context, cmd string, cfg config, status io.Writer) error {
 	if !dedicatedHistoricalReleaseExclusive(cfg) {
