@@ -2,6 +2,8 @@ package futuresv2wire
 
 import (
 	"encoding/json"
+	"math/big"
+	"strconv"
 	"testing"
 )
 
@@ -219,5 +221,131 @@ func TestFeeOrderOnlyReserveCancelNoRevenueV1(t *testing.T) {
 	reserved.HeldRaw = "36134999"
 	if CheckOwnerFeeOrderOnlyV1("reserve", 300000000, f.taker, p, before, reserved, 0, 0, 0) {
 		t.Fatal("one atom short reserve")
+	}
+}
+
+func feeRepeatedMakerSealV1(t *testing.T, f *feeConservationFixtureV1) {
+	t.Helper()
+	inner, e := EncodeOwnerModePlanV3(f.inner)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f.plan.InnerPlan, f.plan.InnerPlanSHA256 = inner, ownerModeDigestV3(inner)
+	f.rawPlan, e = EncodeOwnerFeePlanV1(f.plan)
+	if e != nil {
+		t.Fatal(e)
+	}
+	pin := ownerModeDigestV3(f.rawPlan)
+	f.legs, f.postings, f.postingPins = nil, nil, nil
+	current := map[string]OwnerFeeRecipientHeadV1{}
+	for _, h := range f.heads {
+		current[h.Recipient.RecipientID] = h
+	}
+	for j, fill := range f.inner.Fills {
+		w := f.plan.Fills[j]
+		for k, x := range []struct {
+			role  string
+			term  OwnerFeeTermsV1
+			alloc OwnerFeeAllocationV1
+		}{{"MAKER", f.maker, w.MakerAllocation}, {"TAKER", f.taker, w.TakerAllocation}} {
+			i := 2*j + k
+			r := feeTestLegReceiptV1(pin, x.role, fill, x.alloc, f.proofs[i])
+			raw := feeFixtureJSONBLikeV1(t, r)
+			f.legs = append(f.legs, raw)
+			f.proofs[i].OriginalSHA256 = ownerModeDigestV3(raw)
+			for _, post := range feeAppendPostingsV1(nil, w.EffectID, x.role, x.term, x.alloc) {
+				old := current[post.recipient.RecipientID]
+				id := old.Recipient
+				b, ok := feeDecimal38V1(old.CreditedRaw)
+				if !ok {
+					t.Fatal("bad synthetic head")
+				}
+				after := new(big.Int).Add(b, big.NewInt(post.amount)).String()
+				nextSHA := feeReceiptFixtureDigestV1("repeated-posting-" + strconv.Itoa(len(f.postings)))
+				pr := OwnerFeeRecipientPostingV1{1, OwnerFeeLaneV1, pin, w.EffectID, x.role, post.kind,
+					id.RecipientID, id.CustodyRef, id.ApprovalRef, id.ApprovalSHA256, id.CustodyVersion, id.CustodyVersion + 1,
+					id.CustodySHA256, nextSHA, old.CreditedRaw, after, post.amount}
+				pb := feeFixtureJSONBLikeV1(t, pr)
+				f.postings = append(f.postings, pb)
+				f.postingPins = append(f.postingPins, ownerModeDigestV3(pb))
+				id.CustodyVersion++
+				id.CustodySHA256 = nextSHA
+				current[id.RecipientID] = OwnerFeeRecipientHeadV1{id, after}
+			}
+		}
+	}
+	f.tails = []OwnerFeeRecipientHeadV1{current[f.maker.Referral.RecipientID], current[f.maker.Treasury.RecipientID]}
+}
+func feeRepeatedMakerFixtureV1(t *testing.T) feeConservationFixtureV1 {
+	t.Helper()
+	f := feeMakeConservationFixtureV1(t)
+	a := f.inner.Fills[0]
+	b := a
+	b.MakerOrderID, b.MakerOrderVersion = "second-maker-order", a.MakerOrderVersion+2
+	b.TradeID, b.EvidenceID = "second-maker-trade", "second-maker-evidence"
+	b.Effect = *modeFixtureEffectV3("second-maker-effect")
+	f.inner.Fills = append(f.inner.Fills, b)
+	f.inner.MatchableQtyRaw = 200000000
+	x := f.plan.Fills[0]
+	x.EffectID = b.Effect.EffectID
+	f.plan.Fills = append(f.plan.Fills, x)
+	// The original custody prehead has TWO independently held maker orders.
+	// Both signed fills use that same actual prehead; each immediate debit
+	// advances actual same-Tx custody while its own order version is distinct.
+	f.proofs[0].Before.HeldRaw = "24090000"
+	f.proofs[0].After.HeldRaw = "24045000"
+	m2 := f.proofs[0]
+	m2.Policy.OrderID = b.MakerOrderID
+	m2.Before.OrderVersion = b.MakerOrderVersion
+	m2.Before.CustodyVersion = f.proofs[0].After.CustodyVersion
+	m2.Before.CustodySHA256 = f.proofs[0].After.CustodySHA256
+	m2.Before.TotalRaw = f.proofs[0].After.TotalRaw
+	m2.Before.HeldRaw = f.proofs[0].After.HeldRaw
+	m2.After.OrderVersion = b.MakerOrderVersion + 1
+	m2.After.CustodyVersion = m2.Before.CustodyVersion + 1
+	m2.After.CustodySHA256 = feeReceiptFixtureDigestV1("same-maker-second-after")
+	m2.After.TotalRaw, m2.After.HeldRaw = "49955000", "24000000"
+	m2.LotID = b.TradeID + ":" + b.MakerSide
+	t2 := f.proofs[1]
+	t2.Before = t2.After
+	t2.After.OrderVersion = t2.Before.OrderVersion + 1
+	t2.After.CustodyVersion = t2.Before.CustodyVersion + 1
+	t2.After.CustodySHA256 = feeReceiptFixtureDigestV1("taker-second-after")
+	t2.After.TotalRaw, t2.After.HeldRaw = "99910000", "36045000"
+	t2.After.RemainingRaw, t2.After.RiskRaw, t2.After.PositionFeeRaw, t2.After.OpeningRaw = 100000000, 10000000, 2000000, 45000
+	t2.LotID = b.TradeID + ":" + f.inner.Intent.Side
+	f.proofs = append(f.proofs, m2, t2)
+	feeRepeatedMakerSealV1(t, &f)
+	return f
+}
+func TestFeeOriginalRepeatedMakerOwnerV1(t *testing.T) {
+	f := feeRepeatedMakerFixtureV1(t)
+	if !f.verify() || len(f.legs) != 4 || len(f.postings) != 8 || f.proofs[2].After.TotalRaw != "49955000" ||
+		f.tails[0].CreditedRaw != "45094" || f.tails[1].CreditedRaw != "90206" {
+		t.Fatal("two independently ordered fills from one maker owner did not conserve actual custody and recipient chains")
+	}
+	// Authentic-looking after-head substituted as the second signed initial
+	// consent prehead. Exact original-byte and native immediate proof still
+	// reconcile arithmetically, but consent's immutable prehead is wrong.
+	f.inner.Fills[1].MakerCustodyVersion = f.proofs[0].After.CustodyVersion
+	f.inner.Fills[1].MakerCustodySHA256 = f.proofs[0].After.CustodySHA256
+	feeRepeatedMakerSealV1(t, &f)
+	if f.verify() {
+		t.Fatal("second maker consent did not bind original prehead")
+	}
+	f = feeRepeatedMakerFixtureV1(t)
+	f.proofs[2].Before.CustodyVersion = f.proofs[0].Before.CustodyVersion
+	f.proofs[2].Before.CustodySHA256 = f.proofs[0].Before.CustodySHA256
+	f.proofs[2].After.CustodyVersion = f.proofs[2].Before.CustodyVersion + 1
+	feeRepeatedMakerSealV1(t, &f)
+	if f.verify() {
+		t.Fatal("second actual maker reused initial custody instead of prior actual after-head")
+	}
+	f = feeRepeatedMakerFixtureV1(t)
+	f.proofs[2].Before.OrderVersion--
+	f.proofs[2].After.OrderVersion--
+	feeRepeatedMakerSealV1(t, &f)
+	if f.verify() {
+		t.Fatal("second maker's distinct order version was not enforced")
 	}
 }

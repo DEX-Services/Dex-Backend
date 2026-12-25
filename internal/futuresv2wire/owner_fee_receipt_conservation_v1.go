@@ -195,7 +195,7 @@ func feeReceiptStatesMatchV1(r OwnerFeeLegReceiptV1, b, a OwnerFeeLegStateV1) bo
 		r.RiskBeforeRaw == b.RiskRaw && r.RiskAfterRaw == a.RiskRaw && r.PositionFeeBeforeRaw == b.PositionFeeRaw && r.PositionFeeAfterRaw == a.PositionFeeRaw &&
 		r.OpeningBeforeRaw == b.OpeningRaw && r.OpeningAfterRaw == a.OpeningRaw
 }
-func feeVerifyLegV1(raw []byte, planSHA string, inner OwnerModePlanV3, f OwnerModeFillV3, wire OwnerFeeFillV1, t OwnerFeeTermsV1, termsSHA, role string, proof OwnerFeeNativeLegProofV1) bool {
+func feeVerifyLegV1(raw []byte, planSHA string, inner OwnerModePlanV3, f OwnerModeFillV3, wire OwnerFeeFillV1, t OwnerFeeTermsV1, termsSHA, role string, proof OwnerFeeNativeLegProofV1, makerPrehead feeCustodyStepV1) bool {
 	var r OwnerFeeLegReceiptV1
 	if len(raw) == 0 || len(raw) > ownerFeeReceiptMaxV1 ||
 		!ownerModeReadObjectV3(raw, &r, "version", "lane", "outerPlanSha256", "effectId", "role", "termsSha256", "orderId", "ownerId", "custodyRef",
@@ -216,7 +216,7 @@ func feeVerifyLegV1(raw []byte, planSHA string, inner OwnerModePlanV3, f OwnerMo
 	switch role {
 	case "MAKER":
 		if p.OrderID != f.MakerOrderID || p.OwnerID != f.MakerOwnerID || p.Side != f.MakerSide || p.PolicySHA256 != f.MakerPolicySHA256 ||
-			b.OrderVersion != f.MakerOrderVersion || b.CustodyVersion != f.MakerCustodyVersion || b.CustodySHA256 != f.MakerCustodySHA256 ||
+			b.OrderVersion != f.MakerOrderVersion || makerPrehead.version != f.MakerCustodyVersion || makerPrehead.digest != f.MakerCustodySHA256 ||
 			b.RemainingRaw != f.MakerAvailableQtyRaw || p.LimitPriceRaw != f.PriceRaw {
 			return false
 		}
@@ -325,6 +325,10 @@ func VerifyOwnerFeeFillReceiptConservationV1(rawPlan []byte, legOriginals [][]by
 	addRecipients(taker)
 	lastOrders := map[string]OwnerFeeLegStateV1{}
 	lastCustodies := map[string]feeCustodyStepV1{}
+	// Each maker consent binds the original same-owner custody prehead.
+	// Distinct FIFO orders from that owner then debit the actual contiguous
+	// same-transaction custody chain, never reset it to that signed prehead.
+	makerPreheads := map[string]feeCustodyStepV1{}
 	traderCustodies := map[string]string{inner.Intent.CustodyRef: inner.Intent.OwnerID}
 	traderOwnerCustody := map[string]string{inner.Intent.OwnerID: inner.Intent.CustodyRef}
 	var expected []feeExpectedPostingV1
@@ -346,7 +350,16 @@ func VerifyOwnerFeeFillReceiptConservationV1(rawPlan []byte, legOriginals [][]by
 			idx := 2*j + k
 			n := proofs[idx]
 			order, ref, owner := n.Policy.OrderID, n.Policy.CustodyRef, n.Policy.OwnerID
-			if usedOriginal[n.OriginalSHA256] || !feeVerifyLegV1(legOriginals[idx], planSHA, inner, f, w, leg.t, leg.digest, leg.role, n) {
+			var makerPrehead feeCustodyStepV1
+			if leg.role == "MAKER" {
+				var found bool
+				makerPrehead, found = makerPreheads[owner]
+				if !found {
+					makerPrehead = feeCustodyStepOfV1(n.Before)
+					makerPreheads[owner] = makerPrehead
+				}
+			}
+			if usedOriginal[n.OriginalSHA256] || !feeVerifyLegV1(legOriginals[idx], planSHA, inner, f, w, leg.t, leg.digest, leg.role, n, makerPrehead) {
 				return false
 			}
 			usedOriginal[n.OriginalSHA256] = true
