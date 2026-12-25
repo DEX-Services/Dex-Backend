@@ -98,6 +98,7 @@ type config struct {
 	OwnedCancel            *ownedCancelConfig     `json:"ownedCancel,omitempty"`
 	ApprovedClose          *approvedCloseConfig   `json:"approvedClose,omitempty"`
 	Publication            *publicationConfig     `json:"publication,omitempty"`
+	DedicatedV3            *dedicatedV3Config     `json:"dedicatedV3,omitempty"`
 }
 
 func main() {
@@ -120,6 +121,9 @@ func run(ctx context.Context, args []string, status io.Writer) error {
 	cfg, err := loadConfig(args[2])
 	if err != nil {
 		return err
+	}
+	if cfg.DedicatedV3 != nil {
+		return runDedicatedV3(ctx, args[0], cfg, status)
 	}
 	if args[0] == "serve" && !cfg.Enabled {
 		fmt.Fprintln(status, "Futures V2 private wallet listener disabled by config")
@@ -217,8 +221,22 @@ func loadConfig(path string) (config, error) {
 	if err != nil {
 		return cfg, errors.New("Futures V2 wallet config must be a protected regular file")
 	}
+	return decodeWalletConfig(raw)
+}
+
+func decodeWalletConfig(raw []byte) (config, error) {
+	var cfg config
 	if duplicateKeys(raw) != nil {
 		return cfg, errors.New("invalid Futures V2 wallet config")
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return cfg, errors.New("invalid Futures V2 wallet config")
+	}
+	for key, value := range fields {
+		if strings.EqualFold(key, "dedicatedV3") && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return cfg, errors.New("invalid dedicated V3 wallet configuration")
+		}
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
