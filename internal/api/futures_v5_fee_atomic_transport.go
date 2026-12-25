@@ -26,6 +26,7 @@ type AtomicFeeV5TransportAuthorities struct {
 	OpenRead                        AtomicV3OriginalRead
 	Checkpoint, Recovery, Recipient repo.AtomicV3SignerPin
 	OriginalLeaseSHA256             string
+	CumulativeExitAware             bool
 	Signer                          AtomicFeeV5RecoverySigner
 }
 
@@ -121,7 +122,11 @@ func feeV5Observe(ctx context.Context, a AtomicFeeV5TransportAuthorities, id rep
 	}
 	signed.Manifest = bytes.Clone(signed.Manifest)
 	signed.Signature = bytes.Clone(signed.Signature)
-	v, e := w.VerifyOwnerFeeCurrentRecipientRecoveryV5(pin, r.Plan, raw, signed.Manifest, signed.Signature, time.Now().Unix())
+	verify := w.VerifyOwnerFeeCurrentRecipientRecoveryV5
+	if a.CumulativeExitAware {
+		verify = w.VerifyOwnerFeeCurrentRecipientCumulativeRecoveryV5
+	}
+	v, e := verify(pin, r.Plan, raw, signed.Manifest, signed.Signature, time.Now().Unix())
 	if e != nil {
 		return zero, 0, repo.ErrStandardV2WriteUnavailable
 	}

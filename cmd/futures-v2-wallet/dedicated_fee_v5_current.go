@@ -22,6 +22,7 @@ import (
 
 type dedicatedFeeV5CurrentConfig struct {
 	Enabled             bool                           `json:"enabled"`
+	CumulativeExitAware bool                           `json:"cumulativeExitAware,omitempty"`
 	OpenDSNFile         string                         `json:"openDSNFile"`
 	OpenReadDSNFile     string                         `json:"openReadDSNFile"`
 	Owners              []dedicatedOwnerPin            `json:"owners"`
@@ -240,7 +241,7 @@ func prepareDedicatedFeeV5Current(ctx context.Context, cfg config) (http.Handler
 	if read.Check(probe) != nil {
 		return bad()
 	}
-	a := api.AtomicFeeV5TransportAuthorities{Open: open.Execute, OpenRead: read.ReadOriginal, Checkpoint: pins.plan.Checkpoint, Recovery: pins.recovery, Recipient: pins.recipient, OriginalLeaseSHA256: c.OriginalLeaseSHA256, Signer: signer}
+	a := api.AtomicFeeV5TransportAuthorities{Open: open.Execute, OpenRead: read.ReadOriginal, Checkpoint: pins.plan.Checkpoint, Recovery: pins.recovery, Recipient: pins.recipient, OriginalLeaseSHA256: c.OriginalLeaseSHA256, CumulativeExitAware: c.CumulativeExitAware, Signer: signer}
 	h, e := api.NewAtomicFeeV5CurrentPrivateEndpoint(api.StandardV2SettlementEndpointGrant(g), a)
 	if e != nil {
 		return bad()

@@ -13,6 +13,16 @@ func TestDedicatedNativePrestateOnlyDefaultOffAndExclusion(t *testing.T) {
 	if e := runDedicatedNativePrestate(context.Background(), "serve", c, &b); e != nil || !strings.Contains(b.String(), "disabled") {
 		t.Fatal(e)
 	}
+	c.DedicatedNativePrestate.FeeCumulativeExitAware = true
+	c.DedicatedNativePrestate.Lane = "STOCK_ZERO_V3"
+	if e := runDedicatedNativePrestate(context.Background(), "serve", c, &b); e == nil {
+		t.Fatal("cumulative flag on nonfee lane")
+	}
+	c.DedicatedNativePrestate.Lane = "STOCK_FEE_V1"
+	if e := runDedicatedNativePrestate(context.Background(), "serve", c, &b); e != nil {
+		t.Fatal("explicit cumulative default-off", e)
+	}
+	c.DedicatedNativePrestate.FeeCumulativeExitAware = false
 	c.DedicatedV3 = &dedicatedV3Config{}
 	if dedicatedNativePrestateExclusive(c) || dedicatedV3Exclusive(c) {
 		t.Fatal("stock overlap")

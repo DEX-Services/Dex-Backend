@@ -15,9 +15,10 @@ import (
 )
 
 type dedicatedNativePrestateConfig struct {
-	Enabled     bool   `json:"enabled"`
-	Lane        string `json:"lane"`
-	ReadDSNFile string `json:"readDSNFile"`
+	Enabled                bool   `json:"enabled"`
+	Lane                   string `json:"lane"`
+	ReadDSNFile            string `json:"readDSNFile"`
+	FeeCumulativeExitAware bool   `json:"feeCumulativeExitAware,omitempty"`
 }
 
 var errDedicatedNativePrestate = errors.New("invalid dedicated current native prestate read-only wallet configuration or protected role")
@@ -26,7 +27,7 @@ func dedicatedNativePrestateExclusive(cfg config) bool {
 	return cfg.DedicatedNativePrestate != nil && cfg.DedicatedFeeV5Exit == nil && cfg.DedicatedHistoricalRelease == nil && cfg.DedicatedFeeV5Current == nil && cfg.DedicatedV3 == nil && cfg.DedicatedBI2XV4 == nil && cfg.DedicatedBI2XV4Exit == nil && cfg.DatabaseDSNFile == "" && !cfg.OwnedOpeningSettlement && cfg.Recovery == nil && cfg.OwnedAuthority == nil && cfg.OpeningResolver == nil && cfg.OwnedCancel == nil && cfg.ApprovedClose == nil && cfg.Publication == nil
 }
 func runDedicatedNativePrestate(ctx context.Context, cmd string, cfg config, status io.Writer) error {
-	if !dedicatedNativePrestateExclusive(cfg) {
+	if !dedicatedNativePrestateExclusive(cfg) || (cfg.DedicatedNativePrestate.FeeCumulativeExitAware && cfg.DedicatedNativePrestate.Lane != "STOCK_FEE_V1") {
 		return errDedicatedNativePrestate
 	}
 	if !cfg.Enabled || !cfg.DedicatedNativePrestate.Enabled {
@@ -54,6 +55,9 @@ func prepareDedicatedNativePrestate(ctx context.Context, cfg config) (http.Handl
 		return bad()
 	}
 	c, g := cfg.DedicatedNativePrestate, cfg.Grants[0]
+	if c.FeeCumulativeExitAware && c.Lane != "STOCK_FEE_V1" {
+		return bad()
+	}
 	if g.ReleaseRef == "" || g.ReleaseEpoch < 1 || !serviceURI(g.ClientURI) || g.ClientURI == cfg.ServerURI {
 		return bad()
 	}
@@ -75,6 +79,9 @@ func prepareDedicatedNativePrestate(ctx context.Context, cfg config) (http.Handl
 		role, construct, endpoint = repo.StandardBI2XPrestateRoleV1, repo.NewStandardBI2XPrestateReaderV1, api.NewBI2XPrestatePrivateEndpointV1
 	case "STOCK_FEE_V1":
 		role, construct, endpoint = repo.StandardFeePrestateRoleV1, repo.NewStandardFeePrestateReaderV1, api.NewFeePrestatePrivateEndpointV1
+		if c.FeeCumulativeExitAware {
+			endpoint = api.NewFeeCumulativePrestatePrivateEndpointV1
+		}
 	default:
 		return bad()
 	}

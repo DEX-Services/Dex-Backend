@@ -13,6 +13,14 @@ func TestDedicatedFeeV5CurrentDefaultOffAndExclusion(t *testing.T) {
 	if e := runDedicatedFeeV5Current(context.Background(), "serve", c, &b); e != nil || !strings.Contains(b.String(), "disabled") {
 		t.Fatal(e)
 	}
+	parsed, e := decodeWalletConfig([]byte(`{"version":1,"dedicatedFeeV5Current":{"cumulativeExitAware":true}}`))
+	if e != nil || parsed.DedicatedFeeV5Current == nil || !parsed.DedicatedFeeV5Current.CumulativeExitAware {
+		t.Fatal("explicit cumulative selection", e)
+	}
+	prior, e := decodeWalletConfig([]byte(`{"version":1,"dedicatedFeeV5Current":{}}`))
+	if e != nil || prior.DedicatedFeeV5Current == nil || prior.DedicatedFeeV5Current.CumulativeExitAware {
+		t.Fatal("old strict selection", e)
+	}
 	c.DedicatedNativePrestate = &dedicatedNativePrestateConfig{}
 	if dedicatedFeeV5CurrentExclusive(c) || dedicatedNativePrestateExclusive(c) {
 		t.Fatal("read role overlap")

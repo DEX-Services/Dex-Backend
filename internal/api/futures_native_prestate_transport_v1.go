@@ -38,7 +38,33 @@ func NewFeePrestatePrivateEndpointV1(g StandardV2SettlementEndpointGrant, read N
 	if !nativePrestateStockV1(g.Contract) {
 		return nil, errors.New("exact fee prestate scope required")
 	}
-	return newNativePrestatePrivateEndpointV1(g, read, w.NativeFeePrestatePathV1, repo.StandardFeeAtomicOrderModeV1)
+	return newFeePrestatePrivateEndpointV1(g, read, false)
+}
+
+// The only difference is unsigned source grammar, selected by the
+// protected fee listener configuration. Neither variant grants authority.
+func NewFeeCumulativePrestatePrivateEndpointV1(g StandardV2SettlementEndpointGrant, read NativePrestateReadV1) (http.Handler, error) {
+	return newFeePrestatePrivateEndpointV1(g, read, true)
+}
+func newFeePrestatePrivateEndpointV1(g StandardV2SettlementEndpointGrant, read NativePrestateReadV1, cumulative bool) (http.Handler, error) {
+	if !nativePrestateStockV1(g.Contract) || read == nil {
+		return nil, errors.New("exact fee prestate scope required")
+	}
+	bounded := func(ctx context.Context, id repo.StandardV2WriteIdentity) ([]byte, error) {
+		raw, e := read(ctx, id)
+		if e != nil {
+			return nil, e
+		}
+		if ctx.Err() != nil || len(raw) == 0 || len(raw) > 4<<20 {
+			return nil, repo.ErrStandardV2WriteUnavailable
+		}
+		raw = bytes.Clone(raw)
+		if !w.ValidateNativeFeePrestateProjectionV1(raw, id.ReleaseRef, id.ReleaseEpoch, id.Symbol, id.WriterID, id.Generation, cumulative) || ctx.Err() != nil {
+			return nil, repo.ErrStandardV2WriteUnavailable
+		}
+		return raw, nil
+	}
+	return newNativePrestatePrivateEndpointV1(g, bounded, w.NativeFeePrestatePathV1, repo.StandardFeeAtomicOrderModeV1)
 }
 func newNativePrestatePrivateEndpointV1(g StandardV2SettlementEndpointGrant, read NativePrestateReadV1, path, mode string) (http.Handler, error) {
 	if read == nil || !standardV2SettlementWriter.MatchString(g.Writer) || !standardV2SettlementIdentity.MatchString(g.ReleaseRef) || g.ReleaseEpoch < 1 || !validSettlementClientURI(g.ClientURI) {
